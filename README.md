@@ -45,9 +45,11 @@ juke tui
 
 There are seven views on the top bar: **Now**, **Search**, **Queue**, **Lib** (playlists/Liked/Downloads), **Hist**, **Lyrics** and **Setup**.
 
-The now-playing strip shows a spinning record (or dots), a moving progress bar with playhead, and (when the visualizer is enabled) an animated beat equalizer strip. The **Now** view has a larger block equalizer. Tracks carry a `video` flag set when yt-dlp resolves a video source (YouTube/YouTube Music, Vimeo, or formats with video tracks). With `video_feel` set to `auto`, those video tracks get the retro CRT/VHS panel: framed equalizer, `PLAY`/`SP` OSD, tape timecode and shifting tracking noise. SoundCloud/audio-only tracks and local files stay in normal mode unless you set `video_feel` to `on`; `off` disables it everywhere.
+The **Now** screen is a single big player: spinning record art, a scrolling marquee title when it is too long, artist, status badges, a moving progress bar with playhead, and *one* visualization — whichever style you picked (bars, blocks, wave, dots, or spectrum). There is no separate player strip or visualizer repeated on top of every screen. Tracks carry a `video` flag set when yt-dlp resolves a video source (YouTube/YouTube Music, Vimeo, or formats with video). With `video_feel` set to `auto`, those video tracks get a retro CRT/VHS panel around the chosen visualization with `PLAY`/`SP` OSD, tape timecode and tracking noise. SoundCloud/audio-only tracks and local files stay normal unless `video_feel` is `on`; `off` disables it everywhere.
 
-Lyrics come from LRCLIB (free public API, no login). Synced LRC lyrics highlight and auto-scroll with playback; plain lyrics can be scrolled.
+**Side-by-side view:** press `\` to open a second pane next to the current one (defaults to Lyrics beside Now, or Now beside any other view). Press `w` to switch focus between panes and `1`–`7` to change the focused pane's view — for example Now + Lyrics, Library + Queue, or Search + Playlist. Press `\` again to close it. On narrow terminals the focused view takes the full width.
+
+Lyrics come from LRCLIB (free public API, no login). Synced LRC lyrics highlight and auto-scroll with playback in a full view or in a split pane; plain lyrics can be scrolled.
 
 Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `z` toggles shuffle. When a track ends, juke auto-advances the queue, loops the queue with repeat-all, replays the track with repeat-one, or picks a random other item when shuffle is on.
 
@@ -55,7 +57,8 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 
 | Key | Action |
 | --- | --- |
-| `1`–`7` | Switch view (Now, Search, Queue, Lib, Hist, Lyrics, Setup) |
+| `1`–`7` | Switch the focused view (Now, Search, Queue, Lib, Hist, Lyrics, Setup) |
+| `\` / `w` | Toggle side-by-side panes / switch focus between panes |
 | `/` | Open Search and focus the query box |
 | `ctrl+s` / `S` | Cycle search source while typing / viewing results |
 | `enter` | Search, play selection, or replay from history/library |
@@ -66,6 +69,8 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 | `x` | Delete selected user playlist (with confirm) |
 | `P` | Add selected/current track to Liked, a playlist, or a new playlist |
 | `l` | Toggle like on selected track or current track |
+| `D` | Download selected/current track into the configured folder |
+| `V` | Play selected/current YouTube/video track as real video in the terminal |
 | `space` | Pause / resume |
 | `s` | Stop |
 | `n` / `p` | Next / previous track |
@@ -76,7 +81,11 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 | `r` | Reload config/local data, refetch lyrics on Lyrics tab |
 | `q` / `ctrl+c` | Quit |
 
-In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Retro video feel, Default source, Download format, Repeat, Shuffle, Download folder (opens a text input), and Color on/off. Setting Color off forces the monochrome theme.
+In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it, with a live preview of the spinner, visualizer and theme swatches. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Retro video feel, Default source, Download format, Repeat, Shuffle, Download folder (opens a text input), and Color on/off. Setting Color off forces the monochrome theme.
+
+### Terminal video
+
+`V` in the TUI (or `juke watch "<query or video URL>"` on the CLI) resolves a real muxed video stream for a YouTube/video track and plays it in the terminal using `mpv --vo=tct`. It stops the background audio mpv first, runs mpv in the foreground, and (for the TUI) returns to the interface when mpv exits. `--vo=gpu` opens a normal mpv video window instead. Terminal video depends on your terminal supporting mpv's `tct` output and on yt-dlp returning a progressive video format.
 
 ## CLI
 
@@ -92,6 +101,7 @@ juke play "https://music.youtube.com/watch?v=..."
 juke playlist list
 juke playlist create "Road Trip"
 juke playlist add "Road Trip" "some song"
+juke playlist add "Road Trip" --current     # save the currently playing streamed track
 juke playlist show "Road Trip"
 juke playlist remove "Road Trip" 2          # 1-based index or text match
 juke playlist import "Road Trip" "https://music.youtube.com/playlist?list=..."  # public playlist metadata via yt-dlp
@@ -107,6 +117,7 @@ juke liked
 # Queue
 juke queue add "some song"
 juke queue add --source youtube "some song"
+juke queue add --current                   # add the currently playing track to the queue
 juke queue list
 juke queue remove 2
 juke queue save "Road Trip"                 # save current queue as a playlist
@@ -137,16 +148,20 @@ juke search --source soundcloud "lofi hip hop"
 juke lyrics                                 # lyrics for the current track
 juke lyrics "veridis quo daft punk"         # resolve metadata/search lyrics
 
-# Download audio into the configured folder
+# Download audio into the configured folder (also D in the TUI)
 juke download "veridis quo daft punk"
 juke download --dir "D:\Music\Juke" --format mp3 "some song"
+
+# Play the actual video in the terminal (YouTube/video sources)
+juke watch "some music video"
+juke watch --vo=gpu "some music video"      # normal mpv window instead of tct
 
 # Customization (also editable from the TUI Setup tab)
 juke config show
 juke config get theme
-juke config set theme retro                 # neon | ocean | sunset | matrix | retro | mono
-juke config set visualizer blocks           # bars | blocks | wave | off
-juke config set spinner dots                # vinyl | dots | off
+juke config set theme retro                 # neon | ocean | sunset | matrix | retro | dracula | gruvbox | nord | mono
+juke config set visualizer spectrum         # bars | blocks | wave | dots | spectrum | off
+juke config set spinner tape                # vinyl | dots | tape | off
 juke config set video_feel auto             # auto | on | off
 juke config set default_source soundcloud   # auto | youtube-music | youtube | soundcloud
 juke config set download_dir "D:\Music\Juke"
@@ -224,5 +239,5 @@ internal/playlist            playlists and Liked store
 internal/queue               queue and now-playing store
 internal/lyrics              LRCLIB client, LRC parser, lyrics cache
 internal/download            yt-dlp audio downloads and Downloads folder scanning
-internal/tui                 Bubble Tea interface, themes, visualizer, VHS mode, dashboard
+internal/tui                 Bubble Tea interface, big player, split panes, visualizers, themes, VHS, dashboard
 ```
