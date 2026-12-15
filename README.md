@@ -47,7 +47,7 @@ There are seven views on the top bar: **Now**, **Search**, **Queue**, **Lib** (p
 
 The **Now** screen is a single big player: spinning record art, a scrolling marquee title when it is too long, artist, status badges, a moving progress bar with playhead, and *one* visualization — whichever style you picked (bars, blocks, wave, dots, or spectrum). There is no separate player strip or visualizer repeated on top of every screen. Tracks resolved from video sources carry a small `video` badge and can be watched with `V` (or `juke watch`). Every rendered line is ANSI-safely clamped and padded to a fixed width with a right margin, so long titles, search scrolling and side-by-side panes do not wrap, ghost or shift.
 
-**Look and feel:** choose `ui_style` = `glass` to frame the interface in rounded colored panels, and pick a `background` pattern (`stars`, `rain`, `matrix`, `aurora`, `plasma`) that animates behind the Now player card (glass card optional). `accent` accepts any `#RRGGBB` color to override the active theme's accent/brand/selection color, or `default` to go back to the theme palette.
+**Look and feel:** `ui_style` supports `classic` (thin separators), `glass` (rounded framed panel), `double` (double-line framed panel), and `minimal` (frameless, extra breathing room). `background` animates an ASCII scene behind the Now player card: `stars`, `rain`, `matrix`, `aurora`, `plasma`, `synthwave`, `snow`, `fireflies`, or `nebula` (`off` disables). `accent` accepts any `#RRGGBB` color; `hue_shift`, `saturation`, and `brightness` rotate/adjust every color in the active theme so you can slide an existing style into your own palette.
 
 **Side-by-side view:** press `\` to open a second pane next to the current one (defaults to Lyrics beside Now, or Now beside any other view). Press `w` to switch focus between panes and `1`–`7` to change the focused pane's view — for example Now + Lyrics, Library + Queue, or Search + Playlist. Press `\` again to close it. On narrow terminals the focused view takes the full width. Both panes render at fixed-width, ANSI-safe line lengths so scrolling and lyrics updates stay stable. Backgrounds are drawn on the single-pane Now view; glass framing works in single and split views.
 
@@ -83,14 +83,15 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 | `r` | Reload config/local data, refetch lyrics on Lyrics tab |
 | `q` / `ctrl+c` | Quit |
 
-In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it, with a live preview of the spinner, visualizer and theme swatches. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Video output, UI style (classic/glass), Background (off/stars/rain/matrix/aurora/plasma), Accent color (hex or default), Default source, Download format, Repeat, Shuffle, Download folder (text input), and Color on/off. Setting Color off forces the monochrome theme.
+In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it, with a live preview of the spinner, visualizer and theme swatches. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Video output, UI style (classic/glass/double/minimal), Background (off/stars/rain/matrix/aurora/plasma/synthwave/snow/fireflies/nebula), Accent color (hex or default), Hue shift (15° steps), Saturation (10% steps), Brightness (10% steps), Default source, Download format, Repeat, Shuffle, Download folder (text input), and Color on/off. Setting Color off forces the monochrome theme.
 
 ### Customization at a glance
 
-- **Themes:** `neon`, `ocean`, `sunset`, `matrix`, `retro`, `dracula`, `gruvbox`, `nord`, `mono`; `mono` also turns on automatically when `color` is off.
+- **Themes:** `neon`, `ocean`, `sunset`, `matrix`, `retro`, `dracula`, `gruvbox`, `nord`, `midnight`, `sakura`, `ember`, `mono`; `mono` also turns on automatically when `color` is off.
+- **Color sliders:** `hue_shift` (0–359°, wraps), `saturation` (0–200%, 0 = grayscale), `brightness` (40–200%) transform the active theme palette and custom accent in HSL space, so any theme can be shifted to a different mood.
 - **Accent color:** any hex color (`#00E5FF`, `#FF4F81`, ...) overrides accent, brand, selected row and panel border colors.
-- **UI style:** `classic` uses thin divider lines; `glass` wraps the body (including split panes) in a rounded colored panel and puts the Now player in a glass card when a background is active.
-- **Backgrounds:** animated ASCII patterns behind the Now player card — `stars` (twinkling field), `rain` (falling trails), `matrix` (binary rain), `aurora` (drifting waves), `plasma` (colored interference); `off` disables it.
+- **UI style:** `classic` uses thin divider lines; `glass` wraps the body (including split panes) in a rounded colored panel and puts the Now player in a rounded card when a background is active; `double` uses a double-line frame; `minimal` removes the separator lines for a clean frameless look.
+- **Backgrounds:** animated ASCII patterns behind the Now player card — `stars` (twinkling field), `rain` (falling trails), `matrix` (binary rain), `aurora` (drifting waves), `plasma` (colored interference), `synthwave` (horizon grid), `snow` (drifting flakes), `fireflies` (floating lights), `nebula` (soft colored clouds); `off` disables it.
 - **Visualizers:** `bars`, `blocks`, `wave`, `dots`, `spectrum`, `off`.
 - **Spinners:** `vinyl`, `dots`, `tape`, `off`.
 - **Video output:** `auto` / `gpu` (visible mpv video window managed over IPC); `juke watch --vo=tct` is available as an optional CLI-only terminal renderer.
@@ -99,7 +100,7 @@ In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to 
 
 Video playback resolves the actual YouTube video and audio streams with yt-dlp. YouTube serves separate DASH video-only and audio-only URLs; juke passes the video URL to mpv and loads the audio URL via `--audio-file`, so both play together without downloading or merging.
 
-In the TUI, select or play a YouTube/video track and press `V`. juke stops the background audio stream, opens a managed mpv video window (`--vo=gpu`) with its own IPC pipe, and keeps the TUI running. The Now view switches to a **VIDEO PLAYING IN MPV** card with live playback state and progress. Controls inside the app:
+In the TUI, select or play a YouTube/video track and press `V`. juke resolves the video with preflight validation (rejecting 403 streams and trying the next yt-dlp client profile automatically), pauses the background audio stream, opens a managed mpv video window (`--vo=gpu`) with its own IPC pipe, and keeps the TUI running. Because audio is paused rather than stopped, closing or finishing the video resumes audio at its saved position without re-resolving. The Now view switches to a **VIDEO PLAYING IN MPV** card with live playback state and progress. Controls inside the app:
 
 - `space` — pause/resume the video
 - `[` / `]` — seek back/forward 5 seconds
@@ -195,9 +196,12 @@ juke config set theme retro                 # neon | ocean | sunset | matrix | r
 juke config set visualizer spectrum         # bars | blocks | wave | dots | spectrum | off
 juke config set spinner tape                # vinyl | dots | tape | off
 juke config set video_output auto           # auto/gpu = mpv window (default)
-juke config set ui_style glass              # classic | glass
-juke config set background aurora           # off | stars | rain | matrix | aurora | plasma
+juke config set ui_style glass              # classic | glass | double | minimal
+juke config set background aurora           # off | stars | rain | matrix | aurora | plasma | synthwave | snow | fireflies | nebula
 juke config set accent "#FF4F81"            # any #RRGGBB, or "default"
+juke config set hue_shift 35                # rotate theme hue in degrees (0-359)
+juke config set saturation 120              # 0-200 % (0 = grayscale)
+juke config set brightness 110              # 40-200 %
 juke config set default_source soundcloud   # auto | youtube-music | youtube | soundcloud
 juke config set download_dir "D:\Music\Juke"
 juke config set download_format mp3         # best | mp3 | m4a | opus | flac
@@ -223,7 +227,7 @@ Direct URLs for any site supported by `yt-dlp` work when passed to `play`, `queu
 
 Data lives in `%AppData%\juke` (`os.UserConfigDir()/juke`):
 
-- `config.json` — theme, accent, ui_style, background, visualizer, spinner, video_output, sources, repeat/shuffle, download folder and format, color
+- `config.json` — theme, accent, hue_shift/saturation/brightness, ui_style, background, visualizer, spinner, video_output, sources, repeat/shuffle, download folder and format, color
 - `history.json` — played tracks with `last_played` and `play_count`
 - `liked.json` — Liked list
 - `playlists.json` — user playlists
