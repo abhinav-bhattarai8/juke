@@ -69,6 +69,9 @@ const (
 	setUiStyle
 	setBackground
 	setAccent
+	setHueShift
+	setSaturation
+	setBrightness
 	setSource
 	setFormat
 	setRepeat
@@ -86,6 +89,9 @@ var settingLabels = [settingsCount]string{
 	"UI style",
 	"Background",
 	"Accent color",
+	"Hue shift",
+	"Saturation",
+	"Brightness",
 	"Default source",
 	"Download format",
 	"Repeat",
@@ -221,11 +227,12 @@ type Model struct {
 	settingsCursor int
 
 	// Managed mpv video session (TUI stays alive while the video window plays).
-	video      *video.Session
-	videoTitle string
-	videoState player.State
-	videoPos   time.Duration
-	videoDur   time.Duration
+	video            *video.Session
+	videoTitle       string
+	videoState       player.State
+	videoPos         time.Duration
+	videoDur         time.Duration
+	videoResumeAudio bool
 
 	// Modal overlay.
 	modal       int
@@ -242,7 +249,7 @@ func Run() error {
 	m := newModel()
 	program := tea.NewProgram(m, tea.WithAltScreen())
 	_, err := program.Run()
-	m.stopVideo()
+	m.stopVideo(false)
 	return err
 }
 
@@ -438,14 +445,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setNotice("Video failed: " + msg.err.Error())
 			return m, nil
 		}
-		// Stop the background audio stream (keep the mpv process/pipe idle and
-		// now-playing metadata intact) before opening the video window.
-		if st, err := m.mgr.Player.Status(); err == nil && st != player.StateNotRunning {
-			_ = m.mgr.Player.Stop()
+		// Pause the background audio stream instead of stopping it: its mpv
+		// process keeps the stream loaded and its position, so exiting video
+		// resumes audio instantly without re-resolving.
+		m.videoResumeAudio = false
+		if st, err := m.mgr.Player.Status(); err == nil && st == player.StatePlaying {
+			if err := m.mgr.Player.TogglePause(); err == nil {
+				m.videoResumeAudio = true
+			}
 		}
-		m.state = player.StateIdle
-		m.position = 0
-		m.duration = 0
 		m.busy = true
 		m.busyLabel = "Opening video window"
 		m.setNotice("Opening mpv video window…")
@@ -459,6 +467,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.busyLabel = ""
 		if msg.err != nil {
+			if m.videoResumeAudio {
+				if paused, err := m.mgr.Player.IsPaused(); err == nil && paused {
+					_ = m.mgr.Player.TogglePause()
+				}
+				m.videoResumeAudio = false
+			}
 			m.setNotice("Video failed: " + msg.err.Error())
 			return m, fetchStatusCmd(m.mgr)
 		}
@@ -475,13 +489,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.exited {
-			m.video.Stop()
-			m.video = nil
-			m.videoState = player.StateNotRunning
-			m.videoPos = 0
-			m.videoDur = 0
-			m.state = player.StateIdle
-			m.setNotice("Video ended — back in juke")
+			short := m.video.ShortLived()
+			m.stopVideo(true)
+			if short {
+				m.setNotice("Video failed to start — check mpv-video-debug.log")
+			} else {
+				m.setNotice("Video ended — back in juke")
+			}
 			return m, fetchStatusCmd(m.mgr)
 		}
 		m.videoState = msg.state
@@ -519,7 +533,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Type == tea.KeyCtrlC {
-		m.stopVideo()
+		m.stopVideo(false)
 		return m, tea.Quit
 	}
 	key := msg.String()
@@ -567,7 +581,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.video != nil {
 		switch key {
 		case "V", "esc", "s":
-			m.stopVideo()
+			m.stopVideo(true)
 			m.setNotice("Video closed — back in juke")
 			return m, fetchStatusCmd(m.mgr)
 		case " ":
@@ -577,7 +591,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "]":
 			return m, m.videoSeek(5 * time.Second)
 		case "q":
-			m.stopVideo()
+			m.stopVideo(false)
 			return m, tea.Quit
 		}
 	}
@@ -590,7 +604,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Global quick-access keys.
 	switch key {
 	case "q":
-		m.stopVideo()
+		m.stopVideo(false)
 		return m, tea.Quit
 	case "/":
 		return m, m.focusSearchInput()
@@ -1263,6 +1277,16 @@ func (m *Model) clampListCursor(cursor *int, n int) {
 
 // --- Search actions --------------------------------------------------------
 
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 func cycleChoice(current string, choices []string, delta int) string {
 	idx := 0
 	for i, c := range choices {
@@ -1614,8 +1638,8 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		var lastErr error
-		for _, profile := range resolver.DefaultPlayerClients {
-			attemptCtx, attemptCancel := context.WithTimeout(ctx, 12*time.Second)
+		for _, profile := range resolver.VideoPlayerClients {
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 18*time.Second)
 			resolved, err := resolver.ResolveVideoWithClient(attemptCtx, target, profile)
 			attemptCancel()
 			if err == nil && strings.TrimSpace(resolved.StreamURL) != "" {
@@ -1661,7 +1685,9 @@ func fetchVideoStatusCmd(sess *video.Session) tea.Cmd {
 }
 
 // stopVideo closes the managed mpv video window and clears session state.
-func (m *Model) stopVideo() {
+// When resume is true and audio was playing before video started, the paused
+// background audio mpv is resumed seamlessly at its saved position.
+func (m *Model) stopVideo(resume bool) {
 	if m.video == nil {
 		return
 	}
@@ -1670,6 +1696,18 @@ func (m *Model) stopVideo() {
 	m.videoState = player.StateNotRunning
 	m.videoPos = 0
 	m.videoDur = 0
+	if m.videoResumeAudio {
+		if resume {
+			if paused, err := m.mgr.Player.IsPaused(); err == nil && paused {
+				_ = m.mgr.Player.TogglePause()
+			}
+		} else {
+			// App is quitting; stop the paused background stream so no hidden
+			// paused mpv process is left behind.
+			_ = m.mgr.Player.Stop()
+		}
+		m.videoResumeAudio = false
+	}
 	m.state = player.StateIdle
 }
 
@@ -1745,6 +1783,12 @@ func (m *Model) settingValue(row int) string {
 			return "theme default"
 		}
 		return m.cfg.Accent
+	case setHueShift:
+		return fmt.Sprintf("%d°", m.cfg.HueShift)
+	case setSaturation:
+		return fmt.Sprintf("%d%%", m.cfg.Saturation)
+	case setBrightness:
+		return fmt.Sprintf("%d%%", m.cfg.Brightness)
 	case setSource:
 		return m.cfg.DefaultSource
 	case setFormat:
@@ -1839,6 +1883,24 @@ func (m *Model) cycleSetting(delta int) tea.Cmd {
 	case setAccent:
 		if delta > 0 {
 			return m.openEditAccentModal()
+		}
+	case setHueShift:
+		m.cfg.HueShift = ((m.cfg.HueShift+delta*15)%360 + 360) % 360
+		m.theme = buildTheme(m.cfg)
+		if m.persistConfig() {
+			m.setNotice(fmt.Sprintf("Hue shift: %d°", m.cfg.HueShift))
+		}
+	case setSaturation:
+		m.cfg.Saturation = clampInt(m.cfg.Saturation+delta*10, 0, 200)
+		m.theme = buildTheme(m.cfg)
+		if m.persistConfig() {
+			m.setNotice(fmt.Sprintf("Saturation: %d%%", m.cfg.Saturation))
+		}
+	case setBrightness:
+		m.cfg.Brightness = clampInt(m.cfg.Brightness+delta*10, 40, 200)
+		m.theme = buildTheme(m.cfg)
+		if m.persistConfig() {
+			m.setNotice(fmt.Sprintf("Brightness: %d%%", m.cfg.Brightness))
 		}
 	case setSource:
 		m.cfg.DefaultSource = cycleChoice(m.cfg.DefaultSource, config.SourceChoices, delta)

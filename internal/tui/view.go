@@ -43,101 +43,237 @@ type themeStyles struct {
 	Mono        bool
 }
 
-func newTheme(name string) themeStyles {
-	var accent, amber, green, pink, ink, muted string
-	var colors []lipgloss.Color
-	mono := false
+type themePalette struct {
+	accent, amber, green, pink, ink, muted string
+	colors                                 []string
+	mono                                   bool
+}
 
+func themePaletteFor(name string) themePalette {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "ocean":
-		accent, amber, green, pink = "#00D7FF", "#FFD166", "#38F2B0", "#FF7AB6"
-		ink, muted = "#001018", "#6C8A99"
-		colors = []lipgloss.Color{"#005F8F", "#00A8C6", "#00D7FF", "#7AE7FF"}
+		return themePalette{"#00D7FF", "#FFD166", "#38F2B0", "#FF7AB6", "#001018", "#6C8A99",
+			[]string{"#005F8F", "#00A8C6", "#00D7FF", "#7AE7FF"}, false}
 	case "sunset":
-		accent, amber, green, pink = "#FF8C42", "#FFD166", "#FFE66D", "#FF5E7E"
-		ink, muted = "#1A0F0A", "#9A7B6C"
-		colors = []lipgloss.Color{"#FF5E7E", "#FF8C42", "#FFD166", "#FFE66D"}
+		return themePalette{"#FF8C42", "#FFD166", "#FFE66D", "#FF5E7E", "#1A0F0A", "#9A7B6C",
+			[]string{"#FF5E7E", "#FF8C42", "#FFD166", "#FFE66D"}, false}
 	case "matrix":
-		accent, amber, green, pink = "#39FF14", "#C6FF00", "#39FF14", "#9CFF57"
-		ink, muted = "#001A00", "#3F7F4F"
-		colors = []lipgloss.Color{"#1E7A1E", "#39FF14", "#9CFF57", "#C6FF00"}
+		return themePalette{"#39FF14", "#C6FF00", "#39FF14", "#9CFF57", "#001A00", "#3F7F4F",
+			[]string{"#1E7A1E", "#39FF14", "#9CFF57", "#C6FF00"}, false}
 	case "retro":
-		accent, amber, green, pink = "#FFB000", "#FFD75E", "#33FF66", "#FF3B6B"
-		ink, muted = "#0A0A0A", "#7A8F5A"
-		colors = []lipgloss.Color{"#33FF66", "#FFB000", "#FF3B6B", "#00E5FF"}
+		return themePalette{"#FFB000", "#FFD75E", "#33FF66", "#FF3B6B", "#0A0A0A", "#7A8F5A",
+			[]string{"#33FF66", "#FFB000", "#FF3B6B", "#00E5FF"}, false}
 	case "dracula":
-		accent, amber, green, pink = "#BD93F9", "#F1FA8C", "#50FA7B", "#FF79C6"
-		ink, muted = "#1E1F29", "#6272A4"
-		colors = []lipgloss.Color{"#BD93F9", "#FF79C6", "#50FA7B", "#8BE9FD"}
+		return themePalette{"#BD93F9", "#F1FA8C", "#50FA7B", "#FF79C6", "#1E1F29", "#6272A4",
+			[]string{"#BD93F9", "#FF79C6", "#50FA7B", "#8BE9FD"}, false}
 	case "gruvbox":
-		accent, amber, green, pink = "#FABD2F", "#FE8019", "#B8BB26", "#FB4934"
-		ink, muted = "#1D2021", "#928374"
-		colors = []lipgloss.Color{"#FE8019", "#FABD2F", "#B8BB26", "#FB4934"}
+		return themePalette{"#FABD2F", "#FE8019", "#B8BB26", "#FB4934", "#1D2021", "#928374",
+			[]string{"#FE8019", "#FABD2F", "#B8BB26", "#FB4934"}, false}
 	case "nord":
-		accent, amber, green, pink = "#88C0D0", "#EBCB8B", "#A3BE8C", "#BF616A"
-		ink, muted = "#2E3440", "#7B88A1"
-		colors = []lipgloss.Color{"#88C0D0", "#81A1C1", "#A3BE8C", "#EBCB8B"}
+		return themePalette{"#88C0D0", "#EBCB8B", "#A3BE8C", "#BF616A", "#2E3440", "#7B88A1",
+			[]string{"#88C0D0", "#81A1C1", "#A3BE8C", "#EBCB8B"}, false}
+	case "midnight":
+		return themePalette{"#8B9CFF", "#F2C879", "#7EE0C3", "#F28DB2", "#0B1024", "#6B7A99",
+			[]string{"#8B9CFF", "#7C5CFF", "#F2C879", "#7EE0C3"}, false}
+	case "sakura":
+		return themePalette{"#FF8FB1", "#FFC857", "#B8E0D2", "#FF5C8A", "#1E1015", "#A0848F",
+			[]string{"#FF8FB1", "#FFC857", "#B8E0D2", "#FF5C8A"}, false}
+	case "ember":
+		return themePalette{"#FF9F43", "#FFD166", "#A3D977", "#FF6B6B", "#1A0F0A", "#9A7B6C",
+			[]string{"#FF9F43", "#FFD166", "#A3D977", "#FF6B6B"}, false}
 	case "mono":
-		accent, amber, green, pink = "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF"
-		ink, muted = "#000000", "#A0A0A0"
-		mono = true
+		return themePalette{"#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#000000", "#A0A0A0", nil, true}
 	default: // neon
-		accent, amber, green, pink = "#00E5FF", "#FFC857", "#5FFF87", "#FF4F81"
-		ink, muted = "#000000", "#8C8C8C"
-		colors = []lipgloss.Color{"#00E5FF", "#5FFF87", "#FFC857", "#FF4F81"}
-	}
-
-	selected := lipgloss.NewStyle().Bold(true)
-	tabActive := lipgloss.NewStyle().Bold(true)
-	if mono {
-		selected = selected.Reverse(true)
-		tabActive = tabActive.Reverse(true)
-	} else {
-		selected = selected.Foreground(lipgloss.Color(ink)).Background(lipgloss.Color(accent))
-		tabActive = tabActive.Foreground(lipgloss.Color(ink)).Background(lipgloss.Color(accent))
-	}
-
-	return themeStyles{
-		Name:        strings.ToLower(strings.TrimSpace(name)),
-		Brand:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(accent)),
-		TabActive:   tabActive,
-		TabInactive: lipgloss.NewStyle().Foreground(lipgloss.Color(muted)),
-		Now:         lipgloss.NewStyle().Bold(true),
-		Dim:         lipgloss.NewStyle().Foreground(lipgloss.Color(muted)),
-		Accent:      lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(accent)),
-		Amber:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(amber)),
-		Green:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(green)),
-		Pink:        lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(pink)),
-		Selected:    selected,
-		Divider:     lipgloss.NewStyle().Foreground(lipgloss.Color(muted)),
-		Border:      lipgloss.Color(accent),
-		Colors:      colors,
-		Mono:        mono,
+		return themePalette{"#00E5FF", "#FFC857", "#5FFF87", "#FF4F81", "#000000", "#8C8C8C",
+			[]string{"#00E5FF", "#5FFF87", "#FFC857", "#FF4F81"}, false}
 	}
 }
 
-// buildTheme resolves the configured theme name, monochrome override and
-// optional custom accent color into the runtime style set.
+func newThemeFromPalette(name string, p themePalette) themeStyles {
+	colors := make([]lipgloss.Color, len(p.colors))
+	for i, c := range p.colors {
+		colors[i] = lipgloss.Color(c)
+	}
+	selected := lipgloss.NewStyle().Bold(true)
+	tabActive := lipgloss.NewStyle().Bold(true)
+	if p.mono {
+		selected = selected.Reverse(true)
+		tabActive = tabActive.Reverse(true)
+	} else {
+		selected = selected.Foreground(lipgloss.Color(p.ink)).Background(lipgloss.Color(p.accent))
+		tabActive = tabActive.Foreground(lipgloss.Color(p.ink)).Background(lipgloss.Color(p.accent))
+	}
+	return themeStyles{
+		Name:        strings.ToLower(strings.TrimSpace(name)),
+		Brand:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(p.accent)),
+		TabActive:   tabActive,
+		TabInactive: lipgloss.NewStyle().Foreground(lipgloss.Color(p.muted)),
+		Now:         lipgloss.NewStyle().Bold(true),
+		Dim:         lipgloss.NewStyle().Foreground(lipgloss.Color(p.muted)),
+		Accent:      lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(p.accent)),
+		Amber:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(p.amber)),
+		Green:       lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(p.green)),
+		Pink:        lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(p.pink)),
+		Selected:    selected,
+		Divider:     lipgloss.NewStyle().Foreground(lipgloss.Color(p.muted)),
+		Border:      lipgloss.Color(p.accent),
+		Colors:      colors,
+		Mono:        p.mono,
+	}
+}
+
+func newTheme(name string) themeStyles {
+	return newThemeFromPalette(name, themePaletteFor(name))
+}
+
+// buildTheme resolves the configured theme, monochrome override, custom accent
+// and hue/saturation/brightness sliders into the runtime style set.
 func buildTheme(cfg config.Config) themeStyles {
 	name := cfg.Theme
 	if !cfg.Color {
 		name = "mono"
 	}
-	th := newTheme(name)
-	if !th.Mono && strings.TrimSpace(cfg.Accent) != "" {
-		c := lipgloss.Color(cfg.Accent)
-		th.Accent = lipgloss.NewStyle().Bold(true).Foreground(c)
-		th.Brand = lipgloss.NewStyle().Bold(true).Foreground(c)
-		th.Border = c
-		th.TabActive = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#000000")).Background(c)
-		th.Selected = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#000000")).Background(c)
-		if len(th.Colors) > 0 {
-			th.Colors[0] = c
-		} else {
-			th.Colors = []lipgloss.Color{c}
+	pal := themePaletteFor(name)
+	if !pal.mono {
+		transform := cfg.HueShift != 0 || cfg.Saturation != 100 || cfg.Brightness != 100
+		adjust := func(hex string) string {
+			if !transform {
+				return hex
+			}
+			return transformHex(hex, cfg.HueShift, cfg.Saturation, cfg.Brightness)
+		}
+		if transform {
+			pal.accent = adjust(pal.accent)
+			pal.amber = adjust(pal.amber)
+			pal.green = adjust(pal.green)
+			pal.pink = adjust(pal.pink)
+			pal.muted = adjust(pal.muted)
+			for i := range pal.colors {
+				pal.colors[i] = adjust(pal.colors[i])
+			}
+		}
+		if acc := strings.TrimSpace(cfg.Accent); acc != "" {
+			acc = adjust(acc)
+			pal.accent = acc
+			if len(pal.colors) > 0 {
+				pal.colors[0] = acc
+			} else {
+				pal.colors = []string{acc}
+			}
 		}
 	}
-	return th
+	return newThemeFromPalette(name, pal)
+}
+
+func parseHexRGB(hex string) (r, g, b float64, ok bool) {
+	h := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(h) != 6 {
+		return 0, 0, 0, false
+	}
+	var vals [3]float64
+	for i := 0; i < 3; i++ {
+		var v int
+		if _, err := fmt.Sscanf(h[i*2:i*2+2], "%02x", &v); err != nil {
+			return 0, 0, 0, false
+		}
+		vals[i] = float64(v) / 255.0
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+func rgbToHSL(r, g, b float64) (h, s, l float64) {
+	maxv := math.Max(r, math.Max(g, b))
+	minv := math.Min(r, math.Min(g, b))
+	l = (maxv + minv) / 2
+	if maxv == minv {
+		return 0, 0, l
+	}
+	d := maxv - minv
+	if l > 0.5 {
+		s = d / (2 - maxv - minv)
+	} else {
+		s = d / (maxv + minv)
+	}
+	switch maxv {
+	case r:
+		h = (g - b) / d
+		if g < b {
+			h += 6
+		}
+	case g:
+		h = (b-r)/d + 2
+	default:
+		h = (r-g)/d + 4
+	}
+	h *= 60
+	return h, s, l
+}
+
+func hue2rgb(p, q, t float64) float64 {
+	if t < 0 {
+		t += 1
+	}
+	if t > 1 {
+		t -= 1
+	}
+	switch {
+	case t < 1.0/6.0:
+		return p + (q-p)*6*t
+	case t < 0.5:
+		return q
+	case t < 2.0/3.0:
+		return p + (q-p)*(2.0/3.0-t)*6
+	default:
+		return p
+	}
+}
+
+func hslToRGB(h, s, l float64) (r, g, b float64) {
+	if s == 0 {
+		return l, l, l
+	}
+	var q float64
+	if l < 0.5 {
+		q = l * (1 + s)
+	} else {
+		q = l + s - l*s
+	}
+	p := 2*l - q
+	hn := math.Mod(h, 360)
+	if hn < 0 {
+		hn += 360
+	}
+	hn /= 360
+	return hue2rgb(p, q, hn+1.0/3.0),
+		hue2rgb(p, q, hn),
+		hue2rgb(p, q, hn-1.0/3.0)
+}
+
+// transformHex rotates hue and scales saturation/brightness in HSL space.
+func transformHex(hex string, hueShift, satPct, brightPct int) string {
+	r, g, b, ok := parseHexRGB(hex)
+	if !ok {
+		return hex
+	}
+	h, sat, light := rgbToHSL(r, g, b)
+	h = math.Mod(h+float64(hueShift), 360)
+	if h < 0 {
+		h += 360
+	}
+	sat = math.Max(0, math.Min(1, sat*float64(satPct)/100.0))
+	light = math.Max(0, math.Min(1, light*float64(brightPct)/100.0))
+	r, g, b = hslToRGB(h, sat, light)
+	toByte := func(v float64) int {
+		n := int(math.Round(v * 255))
+		if n < 0 {
+			return 0
+		}
+		if n > 255 {
+			return 255
+		}
+		return n
+	}
+	return fmt.Sprintf("#%02X%02X%02X", toByte(r), toByte(g), toByte(b))
 }
 
 // --- Width / layout helpers ------------------------------------------------
@@ -341,8 +477,13 @@ func (m *Model) View() string {
 	}
 	top := m.renderTopBar(bodyW)
 	separator := m.theme.Divider.Render(strings.Repeat("─", bodyW))
-	// top(1) + sep(1) + body + sep(1) + notice(1) + keys(1) = body + 5.
+	minimal := m.cfg.UiStyle == "minimal"
+	// classic/glass/double: top + sep + body + sep + notice + keys = body + 5.
+	// minimal: top + body + notice + keys = body + 3.
 	bodyHeight := h - 5
+	if minimal {
+		bodyHeight = h - 3
+	}
 	if bodyHeight < 1 {
 		bodyHeight = 1
 	}
@@ -367,8 +508,8 @@ func (m *Model) View() string {
 		body = m.renderModalBody(bodyW, bodyHeight)
 	case m.backgroundActive(bodyW, bodyHeight):
 		body = m.renderNowWithBackground(bodyW, bodyHeight)
-	case m.cfg.UiStyle == "glass" && bodyW >= 6 && bodyHeight >= 4:
-		body = m.renderGlassBody(bodyW, bodyHeight)
+	case (m.cfg.UiStyle == "glass" || m.cfg.UiStyle == "double") && bodyW >= 6 && bodyHeight >= 4:
+		body = m.renderFramedBody(bodyW, bodyHeight, m.cfg.UiStyle)
 	default:
 		body = m.renderMainBody(bodyW, bodyHeight)
 	}
@@ -376,13 +517,17 @@ func (m *Model) View() string {
 	keys := m.theme.Dim.Render(truncate(m.keyHints(), maxInt(1, bodyW)))
 
 	bodyLines := padLines(strings.Split(body, "\n"), bodyHeight)
-	out := make([]string, 0, bodyHeight+5)
+	out := make([]string, 0, h)
 	out = append(out, padDisplay(top, bodyW))
-	out = append(out, padDisplay(separator, bodyW))
+	if !minimal {
+		out = append(out, padDisplay(separator, bodyW))
+	}
 	for _, l := range bodyLines {
 		out = append(out, padDisplay(l, bodyW))
 	}
-	out = append(out, padDisplay(separator, bodyW))
+	if !minimal {
+		out = append(out, padDisplay(separator, bodyW))
+	}
 	out = append(out, padDisplay(notice, bodyW))
 	out = append(out, padDisplay(keys, bodyW))
 	return strings.Join(out, "\n")
@@ -1030,8 +1175,16 @@ func (m *Model) backgroundActive(w, h int) bool {
 		w >= 36 && h >= 12
 }
 
-// renderGlassBody wraps the body content in a rounded, colored panel border.
-func (m *Model) renderGlassBody(w, h int) string {
+func frameChars(style string) (tl, tr, bl, br, h, v string) {
+	if style == "double" {
+		return "╔", "╗", "╚", "╝", "═", "║"
+	}
+	return "╭", "╮", "╰", "╯", "─", "│"
+}
+
+// renderFramedBody wraps the body content in a colored panel border (rounded
+// for glass, double-line for double).
+func (m *Model) renderFramedBody(w, h int, style string) string {
 	innerW := w - 2
 	innerH := h - 2
 	if innerW < 1 || innerH < 1 {
@@ -1042,21 +1195,22 @@ func (m *Model) renderGlassBody(w, h int) string {
 	if m.theme.Mono {
 		border = m.theme.Dim
 	}
+	tl, tr, bl, br, hc, vc := frameChars(style)
 	out := make([]string, 0, h)
-	out = append(out, border.Render("╭"+strings.Repeat("─", innerW)+"╮"))
+	out = append(out, border.Render(tl+strings.Repeat(hc, innerW)+tr))
 	for _, l := range lines {
-		out = append(out, border.Render("│")+padDisplay(l, innerW)+border.Render("│"))
+		out = append(out, border.Render(vc)+padDisplay(l, innerW)+border.Render(vc))
 	}
-	out = append(out, border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+	out = append(out, border.Render(bl+strings.Repeat(hc, innerW)+br))
 	return strings.Join(out, "\n")
 }
 
 // renderNowWithBackground draws the chosen animated background across the full
 // body and places the Now player (optionally in a glass card) in the center.
 func (m *Model) renderNowWithBackground(w, h int) string {
-	glass := m.cfg.UiStyle == "glass"
+	framed := m.cfg.UiStyle == "glass" || m.cfg.UiStyle == "double"
 	borderX, borderY := 0, 0
-	if glass {
+	if framed {
 		borderX, borderY = 2, 2
 	}
 	cardW := w - 10
@@ -1072,7 +1226,7 @@ func (m *Model) renderNowWithBackground(w, h int) string {
 	innerW := cardW - borderX
 	if innerW < 8 {
 		innerW = cardW
-		glass = false
+		framed = false
 	}
 	maxContentH := h - borderY
 	if maxContentH < 1 {
@@ -1083,16 +1237,17 @@ func (m *Model) renderNowWithBackground(w, h int) string {
 		content = content[:maxContentH]
 	}
 	cardLines := make([]string, 0, len(content)+borderY)
-	if glass {
+	if framed {
 		border := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Border)
 		if m.theme.Mono {
 			border = m.theme.Dim
 		}
-		cardLines = append(cardLines, border.Render("╭"+strings.Repeat("─", innerW)+"╮"))
+		tl, tr, bl, br, hc, vc := frameChars(m.cfg.UiStyle)
+		cardLines = append(cardLines, border.Render(tl+strings.Repeat(hc, innerW)+tr))
 		for _, l := range content {
-			cardLines = append(cardLines, border.Render("│")+padDisplay(l, innerW)+border.Render("│"))
+			cardLines = append(cardLines, border.Render(vc)+padDisplay(l, innerW)+border.Render(vc))
 		}
-		cardLines = append(cardLines, border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+		cardLines = append(cardLines, border.Render(bl+strings.Repeat(hc, innerW)+br))
 	} else {
 		for _, l := range content {
 			cardLines = append(cardLines, padDisplay(l, innerW))
@@ -1297,6 +1452,110 @@ func (m *Model) renderBackgroundGrid(w, h int) [][]string {
 					ch = "*"
 				}
 				ci := int((float64(c)+float64(r)+float64(frame)*0.5)/4) % maxInt(1, len(palette))
+				grid[r][c] = styled(ch, ci)
+			}
+		}
+	case "synthwave":
+		horizon := h * 2 / 5
+		if horizon < 1 {
+			horizon = 1
+		}
+		// Star field above the horizon.
+		for r := 0; r < horizon && r < h; r++ {
+			for c := 0; c < w; c++ {
+				hv := hash3(c, r, 21)
+				if hv%43 != 0 {
+					continue
+				}
+				if (frame/6+int(hv))%7 == 0 {
+					continue
+				}
+				grid[r][c] = styled("*", int(hv))
+			}
+		}
+		// Bright horizon line.
+		if horizon < h {
+			for c := 0; c < w; c++ {
+				ch := "="
+				if c%2 == 0 {
+					grid[horizon][c] = styled(ch, 0)
+				} else {
+					grid[horizon][c] = styled(ch, 1)
+				}
+			}
+		}
+		// Perspective grid below the horizon.
+		center := w / 2
+		for r := horizon + 1; r < h; r++ {
+			depth := r - horizon
+			if (depth+frame/4)%3 == 0 {
+				for c := 0; c < w; c++ {
+					if c%2 == 0 {
+						grid[r][c] = styled("-", 2)
+					}
+				}
+			}
+			spacing := 6 + depth/2
+			for x := center; x < w; x += spacing {
+				if x >= 0 && x < w {
+					grid[r][x] = styled("|", 1)
+				}
+				left := center - (x - center)
+				if left >= 0 && left < w {
+					grid[r][left] = styled("|", 1)
+				}
+			}
+		}
+	case "snow":
+		flakes := w/4 + 1
+		for i := 0; i < flakes; i++ {
+			hv := hash3(i, 0, 31)
+			speed := 1 + int((hv/7)%2)
+			y := (frame*speed/3 + int(hv)) % h
+			drift := int(math.Round(math.Sin(float64(frame)/18.0+float64(i)) * 2))
+			x := (int(hv) + drift) % w
+			if x < 0 {
+				x += w
+			}
+			ch := "*"
+			if hv%3 == 0 {
+				ch = "."
+			}
+			grid[y][x] = styled(ch, int(hv))
+		}
+	case "fireflies":
+		count := w/5 + 1
+		for i := 0; i < count; i++ {
+			hv := hash3(i, 0, 41)
+			phase := float64(hv%100) / 100.0 * 2 * math.Pi
+			t := float64(frame) * 0.06
+			cx := int((float64(hv%uint32(maxInt(1, w))) + math.Sin(t+phase)*3 + float64(w))) % w
+			cy := int((math.Abs(math.Cos(t*0.8+phase)) * float64(h)) + float64(hv%uint32(maxInt(1, h))/2))
+			cx = ((cx % w) + w) % w
+			cy = ((cy % h) + h) % h
+			ch := "."
+			if (frame+int(hv))%5 == 0 {
+				ch = "*"
+			}
+			grid[cy][cx] = styled(ch, int(hv))
+		}
+	case "nebula":
+		for r := 0; r < h; r++ {
+			for c := 0; c < w; c++ {
+				t := float64(frame) * 0.018
+				v := math.Sin(float64(c)*0.11+t) + math.Sin(float64(r)*0.21-t*0.7) +
+					math.Sin(float64(c+r)*0.07+t*0.4)
+				if v < 1.15 {
+					continue
+				}
+				ch := ":"
+				if v > 1.75 {
+					ch = "+"
+				}
+				if v > 2.1 {
+					ch = "*"
+				}
+				ci := int((float64(c)*0.05 + float64(r)*0.07 + float64(frame)*0.01)) % maxInt(1, len(palette))
 				grid[r][c] = styled(ch, ci)
 			}
 		}

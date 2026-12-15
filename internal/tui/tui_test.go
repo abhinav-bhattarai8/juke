@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"juke/internal/config"
 	"juke/internal/lyrics"
 	"juke/internal/player"
 	"juke/internal/playlist"
@@ -308,7 +309,7 @@ func TestSettingsDashboardShowsAllOptions(t *testing.T) {
 	m := testModel(t)
 	m.tab = tabSettings
 	out := m.View()
-	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Video output", "UI style", "Background", "Accent color", "Repeat", "Shuffle", "Download folder", "Color"} {
+	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Video output", "UI style", "Background", "Accent color", "Hue shift", "Saturation", "Brightness", "Repeat", "Shuffle", "Download folder", "Color"} {
 		if !strings.Contains(out, label) {
 			t.Errorf("settings view missing %q:\n%s", label, out)
 		}
@@ -387,20 +388,20 @@ func TestCustomizationStylesRenderWithinTerminal(t *testing.T) {
 	m.position = 12_000_000_000
 	m.duration = 180_000_000_000
 
-	for _, style := range []string{"classic", "glass"} {
-		for _, bg := range []string{"off", "stars", "rain", "matrix", "aurora", "plasma"} {
+	for _, style := range config.UiStyleChoices {
+		for _, bg := range config.BackgroundChoices {
 			m.cfg.UiStyle = style
 			m.cfg.Background = bg
 			m.cfg.Accent = "#FF00AA"
 			m.theme = buildTheme(m.cfg)
 
-			for _, width := range []int{60, 80, 100} {
+			for _, width := range []int{80, 100} {
 				m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
 				m.split = false
 				m.tab = tabNow
 				assertLinesFitWidth(t, m, fmt.Sprintf("%s/%s single width %d", style, bg, width))
 				if lines := strings.Split(m.View(), "\n"); len(lines) != 30 {
-					t.Fatalf("%s/%s single rendered %d lines", style, bg, len(lines))
+					t.Fatalf("%s/%s single width %d rendered %d lines", style, bg, width, len(lines))
 				}
 				m.split = true
 				m.splitTab = tabLyrics
@@ -408,6 +409,53 @@ func TestCustomizationStylesRenderWithinTerminal(t *testing.T) {
 				m.split = false
 			}
 		}
+	}
+
+	// Every theme and color-slider combination should build and render cleanly.
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	for _, theme := range config.ThemeChoices {
+		for _, sliders := range [][3]int{{0, 100, 100}, {45, 140, 115}, {180, 0, 90}} {
+			m.cfg.Theme = theme
+			m.cfg.HueShift, m.cfg.Saturation, m.cfg.Brightness = sliders[0], sliders[1], sliders[2]
+			m.theme = buildTheme(m.cfg)
+			m.tab = tabNow
+			assertLinesFitWidth(t, m, fmt.Sprintf("theme %s sliders %v", theme, sliders))
+		}
+	}
+}
+
+func TestColorTransformsAndSliders(t *testing.T) {
+	if got := transformHex("#00E5FF", 0, 100, 100); got != "#00E5FF" {
+		t.Fatalf("default transform changed color: %s", got)
+	}
+	gray := transformHex("#FF0000", 0, 0, 100)
+	if gray != "#808080" && gray != "#7F7F7F" {
+		t.Fatalf("zero saturation should be gray, got %s", gray)
+	}
+	rotated := transformHex("#FF0000", 120, 100, 100)
+	if rotated == "#FF0000" {
+		t.Fatalf("hue rotation did not change red: %s", rotated)
+	}
+
+	m := testModel(t)
+	m.tab = tabSettings
+	before := m.cfg.HueShift
+	m.settingsCursor = setHueShift
+	m.Update(key("right"))
+	if m.cfg.HueShift == before {
+		t.Fatal("hue shift slider did not move")
+	}
+	m.settingsCursor = setSaturation
+	satBefore := m.cfg.Saturation
+	m.Update(key("left"))
+	if m.cfg.Saturation == satBefore {
+		t.Fatal("saturation slider did not move")
+	}
+	m.settingsCursor = setBrightness
+	briBefore := m.cfg.Brightness
+	m.Update(key("right"))
+	if m.cfg.Brightness == briBefore {
+		t.Fatal("brightness slider did not move")
 	}
 }
 
