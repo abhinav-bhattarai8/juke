@@ -168,7 +168,7 @@ func TestEntryToTrackModes(t *testing.T) {
 	}
 }
 
-func TestExtractVideoStreamPrefersMuxedProgressive(t *testing.T) {
+func TestExtractVideoStreamsPrefersMuxedProgressive(t *testing.T) {
 	entry := ytdlpEntry{
 		Formats: []ytdlpFormat{
 			{URL: "https://example.com/hls.m3u8", ACodec: "opus", VCodec: "avc1", Protocol: "m3u8_native", Height: 1080},
@@ -176,15 +176,48 @@ func TestExtractVideoStreamPrefersMuxedProgressive(t *testing.T) {
 			{URL: "https://example.com/muxed-720.mp4", ACodec: "mp4a", VCodec: "avc1", Protocol: "https", Height: 720},
 		},
 	}
-	got, _ := extractVideoStream(entry)
-	if got != "https://example.com/muxed-720.mp4" {
-		t.Fatalf("extractVideoStream = %q, want muxed progressive", got)
+	got, _, audio, _ := extractVideoStreams(entry)
+	// Scanning formats prefers the best video-only format; a separate audio
+	// format is not present here, so only the video URL is returned.
+	if got != "https://example.com/video-only.m4v" {
+		t.Fatalf("extractVideoStreams video = %q", got)
 	}
-	// Fast path returns a progressive muxed entry URL.
-	entry2 := ytdlpEntry{URL: "https://example.com/selected.mp4", VCodec: "avc1", Protocol: "https"}
-	got, _ = extractVideoStream(entry2)
-	if got != "https://example.com/selected.mp4" {
-		t.Fatalf("extractVideoStream fast path = %q", got)
+	if audio != "" {
+		t.Fatalf("extractVideoStreams unexpected audio = %q", audio)
+	}
+
+	// Muxed progressive entry URL fast path.
+	entry2 := ytdlpEntry{URL: "https://example.com/selected.mp4", VCodec: "avc1", ACodec: "mp4a", Protocol: "https"}
+	got, _, audio, _ = extractVideoStreams(entry2)
+	if got != "https://example.com/selected.mp4" || audio != "" {
+		t.Fatalf("extractVideoStreams fast path = %q / %q", got, audio)
+	}
+}
+
+func TestExtractVideoStreamsSeparateDASHFormats(t *testing.T) {
+	entry := ytdlpEntry{
+		RequestedDownloads: []ytdlpFormat{
+			{
+				FormatID: "137+251",
+				RequestedFormats: []ytdlpFormat{
+					{URL: "https://example.com/video-720.mp4", VCodec: "avc1", ACodec: "none", Protocol: "https", Height: 720, HTTPHeaders: map[string]string{"User-Agent": "ua-v"}},
+					{URL: "https://example.com/audio-128.m4a", VCodec: "none", ACodec: "mp4a", Protocol: "https", ABR: 128},
+				},
+			},
+		},
+	}
+	video, vHeaders, audio, aHeaders := extractVideoStreams(entry)
+	if video != "https://example.com/video-720.mp4" {
+		t.Fatalf("video = %q", video)
+	}
+	if audio != "https://example.com/audio-128.m4a" {
+		t.Fatalf("audio = %q", audio)
+	}
+	if vHeaders["User-Agent"] != "ua-v" {
+		t.Fatalf("video headers = %v", vHeaders)
+	}
+	if aHeaders["User-Agent"] != "ua-v" {
+		t.Fatalf("audio headers should fall back to video headers, got %v", aHeaders)
 	}
 }
 

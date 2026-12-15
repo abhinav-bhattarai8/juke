@@ -541,11 +541,32 @@ func (c *Client) IsPaused() (bool, error) {
 	return paused, nil
 }
 
-// TerminalVideoArgs builds mpv arguments for foreground terminal video
-// playback (mpv's tct true-color terminal output by default). The stream URL
-// and the same filtered HTTP headers used by the audio player are included so
-// googlevideo URLs behave consistently.
+// VideoOutputSequence expands a video_output preference into mpv vo names to
+// try in order. "auto" tries terminal tct first and falls back to a normal
+// gpu window (tct is not usable in every Windows terminal). An explicit vo
+// like "gpu" or "kitty" is tried once.
+func VideoOutputSequence(vo string) []string {
+	switch strings.ToLower(strings.TrimSpace(vo)) {
+	case "", "auto":
+		return []string{"tct", "gpu"}
+	case "window":
+		return []string{"gpu"}
+	default:
+		return []string{strings.TrimSpace(vo)}
+	}
+}
+
+// TerminalVideoArgs builds mpv arguments for foreground video playback. The
+// default vo is mpv's tct true-color terminal output; a normal window uses vo
+// "gpu". The stream URL and filtered HTTP headers used by the audio player are
+// included so googlevideo URLs behave consistently.
 func TerminalVideoArgs(streamURL string, headers map[string]string, vo string) []string {
+	return TerminalVideoArgsWithAudio(streamURL, headers, "", nil, vo)
+}
+
+// TerminalVideoArgsWithAudio builds video args including an optional separate
+// audio URL (used for YouTube's DASH video-only + audio-only streams).
+func TerminalVideoArgsWithAudio(videoURL string, videoHeaders map[string]string, audioURL string, audioHeaders map[string]string, vo string) []string {
 	if strings.TrimSpace(vo) == "" {
 		vo = "tct"
 	}
@@ -558,6 +579,10 @@ func TerminalVideoArgs(streamURL string, headers map[string]string, vo string) [
 		"--really-quiet",
 	}
 
+	headers := videoHeaders
+	if len(headers) == 0 {
+		headers = audioHeaders
+	}
 	ua := ""
 	fields := make([]string, 0, len(headers))
 	for k, v := range headers {
@@ -576,6 +601,12 @@ func TerminalVideoArgs(streamURL string, headers map[string]string, vo string) [
 			strings.EqualFold(k, "Accept-Encoding") {
 			continue
 		}
+		// Complex header values (commas/backslashes/quotes) can be mangled by
+		// Windows command-line quoting and mpv's comma-separated list option;
+		// mpv/libcurl provides sensible defaults for those instead.
+		if strings.ContainsAny(v, ",\\\"") {
+			continue
+		}
 		fields = append(fields, k+": "+v)
 	}
 	sort.Strings(fields)
@@ -590,7 +621,10 @@ func TerminalVideoArgs(streamURL string, headers map[string]string, vo string) [
 		}
 		args = append(args, "--http-header-fields="+strings.Join(escaped, ","))
 	}
-	return append(args, streamURL)
+	if strings.TrimSpace(audioURL) != "" {
+		args = append(args, "--audio-file="+audioURL)
+	}
+	return append(args, videoURL)
 }
 
 func escapeMpvListValue(s string) string {

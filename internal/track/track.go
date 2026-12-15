@@ -22,9 +22,11 @@ type Track struct {
 	// Video is true when the track came from a video source (YouTube/YouTube
 	// Music watch pages, other video sites, or yt-dlp formats with video). It
 	// lets the TUI enable the retro VHS/video feel only for video tracks.
-	Video       bool              `json:"video,omitempty"`
-	StreamURL   string            `json:"-"`
-	HTTPHeaders map[string]string `json:"-"`
+	Video            bool              `json:"video,omitempty"`
+	StreamURL        string            `json:"-"`
+	HTTPHeaders      map[string]string `json:"-"`
+	AudioURL         string            `json:"-"`
+	AudioHTTPHeaders map[string]string `json:"-"`
 }
 
 // DisplayName returns a compact "Title — Artist" label for terminal output.
@@ -65,6 +67,8 @@ func (t Track) Clean() Track {
 	t.Query = strings.TrimSpace(t.Query)
 	t.StreamURL = ""
 	t.HTTPHeaders = nil
+	t.AudioURL = ""
+	t.AudioHTTPHeaders = nil
 	return t
 }
 

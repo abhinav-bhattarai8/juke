@@ -25,13 +25,15 @@ var DefaultPlayerClients = []string{
 }
 
 type ytdlpFormat struct {
-	URL         string            `json:"url"`
-	ACodec      string            `json:"acodec"`
-	VCodec      string            `json:"vcodec"`
-	ABR         float64           `json:"abr"`
-	Height      int               `json:"height"`
-	Protocol    string            `json:"protocol"`
-	HTTPHeaders map[string]string `json:"http_headers"`
+	FormatID         string            `json:"format_id"`
+	URL              string            `json:"url"`
+	ACodec           string            `json:"acodec"`
+	VCodec           string            `json:"vcodec"`
+	ABR              float64           `json:"abr"`
+	Height           int               `json:"height"`
+	Protocol         string            `json:"protocol"`
+	HTTPHeaders      map[string]string `json:"http_headers"`
+	RequestedFormats []ytdlpFormat     `json:"requested_formats"`
 }
 
 type ytdlpEntry struct {
@@ -51,6 +53,7 @@ type ytdlpEntry struct {
 	HTTPHeaders        map[string]string `json:"http_headers"`
 	Entries            []ytdlpEntry      `json:"entries"`
 	RequestedDownloads []ytdlpFormat     `json:"requested_downloads"`
+	RequestedFormats   []ytdlpFormat     `json:"requested_formats"`
 	Formats            []ytdlpFormat     `json:"formats"`
 }
 
@@ -324,9 +327,11 @@ func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (tr
 		args = append(args, "--extractor-args", "youtube:player_client="+playerClient)
 	}
 	args = append(args,
-		// Prefer a single progressive HTTP stream that already has both video
-		// and audio so mpv can render it without a DASH manifest.
-		"-f", "best[protocol^=http][vcodec!=none][acodec!=none]/best[protocol^=http]/best",
+		// YouTube usually offers separate DASH video-only + audio-only
+		// progressive HTTP URLs. Ask yt-dlp for a video+audio pair, falling
+		// back to a muxed progressive stream when one exists. The two HTTP URLs
+		// are passed to mpv as the video file plus --audio-file.
+		"-f", "bestvideo[protocol^=http][height<=720]+bestaudio[protocol^=http]/best[protocol^=http][vcodec!=none][acodec!=none]/best[protocol^=http][vcodec!=none]+bestaudio[protocol^=http]/best[protocol^=http]/best",
 		"--dump-single-json",
 		searchTarget,
 	)
@@ -352,8 +357,8 @@ func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (tr
 		entry = root.Entries[0]
 	}
 
-	streamURL, headers := extractVideoStream(entry)
-	if streamURL == "" {
+	videoURL, videoHeaders, audioURL, audioHeaders := extractVideoStreams(entry)
+	if videoURL == "" {
 		return track.Track{}, errors.New("yt-dlp returned no playable video stream")
 	}
 
@@ -385,94 +390,133 @@ func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (tr
 	}
 
 	return track.Track{
-		Title:       title,
-		Artist:      artist,
-		Query:       durable,
-		Duration:    time.Duration(duration * float64(time.Second)),
-		Video:       true,
-		StreamURL:   streamURL,
-		HTTPHeaders: headers,
+		Title:            title,
+		Artist:           artist,
+		Query:            durable,
+		Duration:         time.Duration(duration * float64(time.Second)),
+		Video:            true,
+		StreamURL:        videoURL,
+		HTTPHeaders:      videoHeaders,
+		AudioURL:         audioURL,
+		AudioHTTPHeaders: audioHeaders,
 	}, nil
 }
 
-// extractVideoStream picks the best progressive stream that has both video and
-// audio, falling back to whatever progressive URL yt-dlp returned.
-func extractVideoStream(entry ytdlpEntry) (string, map[string]string) {
-	headers := entry.HTTPHeaders
-	if u := strings.TrimSpace(entry.URL); u != "" && !isTVHTML5URL(u) && !isHLSURL(u, entry.Protocol) {
-		vc := strings.ToLower(strings.TrimSpace(entry.VCodec))
-		if vc == "" || vc != "none" {
-			return u, headers
-		}
-	}
+// extractVideoStreams picks the best video URL and optional separate audio URL
+// from yt-dlp metadata. YouTube normally returns a requested video+audio pair
+// (requested_formats); muxed progressive formats are supported as a fallback.
+func extractVideoStreams(entry ytdlpEntry) (videoURL string, videoHeaders map[string]string, audioURL string, audioHeaders map[string]string) {
+	entryHeaders := entry.HTTPHeaders
 
-	bestURL := ""
-	bestHeaders := headers
-	bestScore := -1000
-	bestHeight := -1
-	bestABR := -1.0
-
-	consider := func(u string, h map[string]string, acodec, vcodec, protocol string, abr float64, height int) {
+	usable := func(u, protocol string) bool {
 		u = strings.TrimSpace(u)
-		if u == "" {
-			return
+		if u == "" || isTVHTML5URL(u) || isHLSURL(u, protocol) {
+			return false
 		}
-		score := 0
+		return true
+	}
+	hasVideo := func(f ytdlpFormat) bool {
+		vc := strings.ToLower(strings.TrimSpace(f.VCodec))
+		return vc != "" && vc != "none"
+	}
+	hasAudio := func(f ytdlpFormat) bool {
+		ac := strings.ToLower(strings.TrimSpace(f.ACodec))
+		return ac != "" && ac != "none"
+	}
+
+	// 1. request_downloads / requested_formats carries yt-dlp's selected pair.
+	var requested []ytdlpFormat
+	for _, rd := range entry.RequestedDownloads {
+		if len(rd.RequestedFormats) > 0 {
+			requested = append(requested, rd.RequestedFormats...)
+		} else if usable(rd.URL, rd.Protocol) {
+			requested = append(requested, rd)
+		}
+	}
+	if len(entry.RequestedFormats) > 0 {
+		requested = append(requested, entry.RequestedFormats...)
+	}
+	if len(requested) > 0 {
+		var bestVideo, bestAudio *ytdlpFormat
+		for i := range requested {
+			f := &requested[i]
+			if !usable(f.URL, f.Protocol) {
+				continue
+			}
+			if hasVideo(*f) && hasAudio(*f) {
+				// Muxed stream: use it directly, no separate audio needed.
+				return strings.TrimSpace(f.URL), firstHeaders(f.HTTPHeaders, entryHeaders), "", nil
+			}
+			if hasVideo(*f) && (bestVideo == nil || f.Height > bestVideo.Height) {
+				bestVideo = f
+			}
+			if hasAudio(*f) && !hasVideo(*f) && (bestAudio == nil || f.ABR > bestAudio.ABR) {
+				bestAudio = f
+			}
+		}
+		if bestVideo != nil {
+			videoURL = strings.TrimSpace(bestVideo.URL)
+			videoHeaders = firstHeaders(bestVideo.HTTPHeaders, entryHeaders)
+			if bestAudio != nil {
+				audioURL = strings.TrimSpace(bestAudio.URL)
+				audioHeaders = firstHeaders(bestAudio.HTTPHeaders, videoHeaders)
+			}
+			return videoURL, videoHeaders, audioURL, audioHeaders
+		}
+	}
+
+	// 2. Muxed progressive entry URL fast path.
+	if usable(entry.URL, entry.Protocol) && (strings.EqualFold(entry.VCodec, "") || !strings.EqualFold(entry.VCodec, "none")) &&
+		(strings.EqualFold(entry.ACodec, "") || !strings.EqualFold(entry.ACodec, "none")) {
+		return strings.TrimSpace(entry.URL), entryHeaders, "", nil
+	}
+
+	// 3. Fall back to scanning all formats for the best muxed or video+audio pair.
+	var bestMuxed, bestVideo, bestAudio *ytdlpFormat
+	for i := range entry.Formats {
+		f := &entry.Formats[i]
+		if !usable(f.URL, f.Protocol) {
+			continue
+		}
+		v, a := hasVideo(*f), hasAudio(*f)
 		switch {
-		case isTVHTML5URL(u):
-			score -= 100
-		case isHLSURL(u, protocol):
-			score -= 50
-		default:
-			score += 30
-		}
-		vc := strings.ToLower(strings.TrimSpace(vcodec))
-		ac := strings.ToLower(strings.TrimSpace(acodec))
-		if vc != "" && vc != "none" {
-			score += 40
-		}
-		if ac != "" && ac != "none" {
-			score += 30
-		}
-		better := score > bestScore ||
-			(score == bestScore && height > bestHeight) ||
-			(score == bestScore && height == bestHeight && abr > bestABR)
-		if better {
-			bestScore = score
-			bestHeight = height
-			bestABR = abr
-			bestURL = u
-			if len(h) > 0 {
-				bestHeaders = h
-			} else {
-				bestHeaders = headers
+		case v && a:
+			if bestMuxed == nil || f.Height > bestMuxed.Height {
+				bestMuxed = f
+			}
+		case v:
+			if bestVideo == nil || f.Height > bestVideo.Height {
+				bestVideo = f
+			}
+		case a:
+			if bestAudio == nil || f.ABR > bestAudio.ABR {
+				bestAudio = f
 			}
 		}
 	}
-
-	for _, dl := range entry.RequestedDownloads {
-		consider(dl.URL, dl.HTTPHeaders, dl.ACodec, dl.VCodec, dl.Protocol, dl.ABR, dl.Height)
-	}
-	for _, f := range entry.Formats {
-		consider(f.URL, f.HTTPHeaders, f.ACodec, f.VCodec, f.Protocol, f.ABR, f.Height)
-	}
-	consider(entry.URL, headers, entry.ACodec, entry.VCodec, entry.Protocol, entry.ABR, entry.Height)
-
-	if bestURL != "" && bestScore > -50 {
-		return bestURL, bestHeaders
-	}
-	if u := strings.TrimSpace(entry.URL); u != "" {
-		return u, headers
-	}
-	for _, dl := range entry.RequestedDownloads {
-		if u := strings.TrimSpace(dl.URL); u != "" {
-			if len(dl.HTTPHeaders) > 0 {
-				return u, dl.HTTPHeaders
-			}
-			return u, headers
+	if bestVideo != nil {
+		videoURL = strings.TrimSpace(bestVideo.URL)
+		videoHeaders = firstHeaders(bestVideo.HTTPHeaders, entryHeaders)
+		if bestAudio != nil {
+			audioURL = strings.TrimSpace(bestAudio.URL)
+			audioHeaders = firstHeaders(bestAudio.HTTPHeaders, videoHeaders)
 		}
+		return videoURL, videoHeaders, audioURL, audioHeaders
 	}
-	return "", nil
+	if bestMuxed != nil {
+		return strings.TrimSpace(bestMuxed.URL), firstHeaders(bestMuxed.HTTPHeaders, entryHeaders), "", nil
+	}
+	if usable(entry.URL, entry.Protocol) {
+		return strings.TrimSpace(entry.URL), entryHeaders, "", nil
+	}
+	return "", nil, "", nil
+}
+
+func firstHeaders(primary, fallback map[string]string) map[string]string {
+	if len(primary) > 0 {
+		return primary
+	}
+	return fallback
 }
 
 func looksLikeURL(s string) bool {
