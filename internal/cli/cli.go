@@ -1,0 +1,819 @@
+// Package cli implements juke's non-interactive command-line interface. Every
+// subcommand is standalone and exits cleanly; running `juke` with no arguments
+// (or `juke tui`) launches the Bubble Tea interface instead.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"juke/internal/history"
+	"juke/internal/playback"
+	"juke/internal/player"
+	"juke/internal/playlist"
+	"juke/internal/queue"
+	"juke/internal/resolver"
+	"juke/internal/track"
+	"juke/internal/tui"
+)
+
+// Run executes a juke subcommand and returns the process exit code.
+func Run(args []string) int {
+	if len(args) == 0 {
+		return runTUI()
+	}
+
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+
+	switch sub {
+	case "tui":
+		return runTUI()
+	case "play":
+		return cmdPlay(rest)
+	case "queue":
+		return cmdQueue(rest)
+	case "next":
+		return cmdNext()
+	case "prev":
+		return cmdPrev()
+	case "pause":
+		return cmdPause()
+	case "stop":
+		return cmdStop()
+	case "status":
+		return cmdStatus()
+	case "seek":
+		return cmdSeek(rest)
+	case "reset":
+		return cmdReset()
+	case "history":
+		return cmdHistory(rest)
+	case "like":
+		return cmdLike(rest)
+	case "unlike":
+		return cmdUnlike(rest)
+	case "liked":
+		return cmdLiked()
+	case "playlist":
+		return cmdPlaylist(rest)
+	case "search":
+		return cmdSearch(rest)
+	case "help", "-h", "--help":
+		printUsage()
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command %q\n\n", args[0])
+		printUsage()
+		return 1
+	}
+}
+
+func runTUI() int {
+	if err := tui.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// --- play ------------------------------------------------------------------
+
+func cmdPlay(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke play <query or URL> | --playlist <name> | --liked")
+		return 1
+	}
+
+	switch {
+	case args[0] == "--liked" || args[0] == "-l":
+		return playNamedPlaylist(playlist.LikedName)
+	case args[0] == "--playlist" || args[0] == "-p":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke play --playlist <name>")
+			return 1
+		}
+		return playNamedPlaylist(strings.Join(args[1:], " "))
+	case strings.HasPrefix(args[0], "--playlist="):
+		name := strings.TrimSpace(strings.TrimPrefix(args[0], "--playlist="))
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "Usage: juke play --playlist=<name>")
+			return 1
+		}
+		return playNamedPlaylist(name)
+	}
+
+	query := strings.Join(args, " ")
+	fmt.Printf("Searching & resolving stream for %q...\n", query)
+	mgr := playback.New()
+	trk, err := mgr.PlayQuery(context.Background(), query)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Playback error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Playing: %s\n", trk.DisplayName())
+	return 0
+}
+
+func playNamedPlaylist(name string) int {
+	mgr := playback.New()
+	trk, err := mgr.PlayList(context.Background(), name, 0)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Playback error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Playing playlist %q: %s\n", name, trk.DisplayName())
+	return 0
+}
+
+// --- queue -----------------------------------------------------------------
+
+func cmdQueue(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke queue add <query or URL> | list | remove <index> | clear")
+		return 1
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+
+	switch action {
+	case "add":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "Usage: juke queue add <query or URL>")
+			return 1
+		}
+		query := strings.Join(rest, " ")
+		fmt.Printf("Resolving metadata for %q...\n", query)
+		mgr := playback.New()
+		trk, err := mgr.ResolveMetadata(context.Background(), query)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+			return 1
+		}
+		pos, err := queue.Add(trk)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Queued #%d: %s\n", pos, trk.DisplayName())
+		return 0
+
+	case "list", "ls":
+		st, err := queue.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		if len(st.Items) == 0 {
+			fmt.Println("Queue is empty.")
+			return 0
+		}
+		for i, trk := range st.Items {
+			marker := "  "
+			if i == st.Index {
+				marker = "▶ "
+			}
+			fmt.Printf("%s%2d. %s%s\n", marker, i+1, trk.DisplayName(), durationSuffix(trk))
+		}
+		return 0
+
+	case "remove", "rm":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "Usage: juke queue remove <index>")
+			return 1
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(rest[0]))
+		if err != nil || n < 1 {
+			fmt.Fprintf(os.Stderr, "Invalid queue index %q (use a 1-based number from `juke queue list`)\n", rest[0])
+			return 1
+		}
+		st, err := queue.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		if n > len(st.Items) {
+			fmt.Fprintf(os.Stderr, "Queue index %d out of range (1-%d)\n", n, len(st.Items))
+			return 1
+		}
+		removed := st.Items[n-1]
+		if err := queue.Remove(n - 1); err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Removed from queue: %s\n", removed.DisplayName())
+		return 0
+
+	case "clear":
+		if err := queue.Clear(); err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		fmt.Println("Queue cleared.")
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown queue action %q\nUsage: juke queue add <query or URL> | list | remove <index> | clear\n", args[0])
+		return 1
+	}
+}
+
+// --- playback controls -----------------------------------------------------
+
+func cmdNext() int {
+	mgr := playback.New()
+	trk, err := mgr.PlayNext(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Next error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Playing: %s\n", trk.DisplayName())
+	return 0
+}
+
+func cmdPrev() int {
+	mgr := playback.New()
+	trk, err := mgr.PlayPrev(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Prev error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Playing: %s\n", trk.DisplayName())
+	return 0
+}
+
+func cmdPause() int {
+	mgr := playback.New()
+	if err := mgr.Player.TogglePause(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	st, err := mgr.Player.Status()
+	if err != nil {
+		fmt.Println("Toggled pause")
+		return 0
+	}
+	printStatusLine(mgr, st)
+	return 0
+}
+
+func cmdStop() int {
+	mgr := playback.New()
+	if st, err := mgr.Player.Status(); err != nil || st == player.StateNotRunning {
+		// Don't start an idle mpv just to stop it.
+		fmt.Println("Status: idle")
+		return 0
+	}
+	if err := mgr.Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	fmt.Println("Status: idle")
+	return 0
+}
+
+func cmdStatus() int {
+	mgr := playback.New()
+	st, err := mgr.Player.Status()
+	if err != nil || st == player.StateNotRunning {
+		fmt.Println("Status: idle / mpv not running")
+		return 0
+	}
+	printStatusLine(mgr, st)
+	if st == player.StatePlaying || st == player.StatePaused {
+		if pos, dur, pErr := mgr.Player.Progress(); pErr == nil && dur > 0 {
+			fmt.Println("Progress: " + formatProgressBar(24, pos, dur))
+		}
+	}
+	return 0
+}
+
+// printStatusLine prints "Status: playing — Title — Artist" using persisted
+// now-playing metadata when available.
+func printStatusLine(mgr *playback.Manager, st player.State) {
+	label := "idle"
+	switch st {
+	case player.StatePlaying:
+		label = "playing"
+	case player.StatePaused:
+		label = "paused"
+	case player.StateIdle:
+		label = "idle"
+	default:
+		label = "idle / mpv not running"
+	}
+	suffix := ""
+	if st == player.StatePlaying || st == player.StatePaused {
+		if qst, err := queue.Load(); err == nil && qst.NowPlaying != nil {
+			suffix = " — " + qst.NowPlaying.DisplayName()
+		}
+	}
+	fmt.Printf("Status: %s%s\n", label, suffix)
+}
+
+func cmdSeek(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke seek <+seconds|-seconds|seconds>   (e.g. juke seek +5, juke seek -5, juke seek 60)")
+		return 1
+	}
+	delta, absolute, err := parseSeekArg(args[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Seek error: %v\n", err)
+		return 1
+	}
+
+	mgr := playback.New()
+	st, err := mgr.Player.Status()
+	if err != nil || st == player.StateNotRunning {
+		fmt.Fprintln(os.Stderr, "Seek error: mpv is not running")
+		return 1
+	}
+	if st != player.StatePlaying && st != player.StatePaused {
+		fmt.Fprintln(os.Stderr, "Seek error: nothing is playing")
+		return 1
+	}
+	if err := mgr.Player.Seek(delta, absolute); err != nil {
+		fmt.Fprintf(os.Stderr, "Seek error: %v\n", err)
+		return 1
+	}
+	if absolute {
+		fmt.Printf("Seeked to %s\n", track.FormatDuration(delta))
+	} else {
+		fmt.Printf("Seeked %s%s\n", signOf(delta), track.FormatDuration(absDuration(delta)))
+	}
+	return 0
+}
+
+func parseSeekArg(raw string) (delta time.Duration, absolute bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, errors.New("empty seek argument")
+	}
+	// Allow an optional trailing "s" (e.g. +5s, -10s, 60s).
+	s = strings.TrimSuffix(strings.TrimSuffix(s, "s"), "S")
+	relative := strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-")
+	num := strings.TrimPrefix(s, "+")
+	secs, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid seconds %q", raw)
+	}
+	if !relative && secs < 0 {
+		return 0, false, errors.New("absolute position cannot be negative")
+	}
+	return time.Duration(secs * float64(time.Second)), !relative, nil
+}
+
+func signOf(d time.Duration) string {
+	if d < 0 {
+		return "-"
+	}
+	return "+"
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func cmdReset() int {
+	mgr := playback.New()
+	mgr.Reset()
+	fmt.Println("Status: reset")
+	return 0
+}
+
+// --- history ---------------------------------------------------------------
+
+func cmdHistory(args []string) int {
+	if len(args) == 0 {
+		return listHistory(20)
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	switch action {
+	case "clear":
+		if err := history.Clear(); err != nil {
+			fmt.Fprintf(os.Stderr, "History error: %v\n", err)
+			return 1
+		}
+		fmt.Println("History cleared.")
+		return 0
+	case "play", "replay":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke history play <index>   (1-based index from `juke history`)")
+			return 1
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[1]))
+		if err != nil || n < 1 {
+			fmt.Fprintf(os.Stderr, "Invalid history index %q\n", args[1])
+			return 1
+		}
+		entries, err := history.Recent(0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "History error: %v\n", err)
+			return 1
+		}
+		if len(entries) == 0 {
+			fmt.Fprintln(os.Stderr, "History is empty.")
+			return 1
+		}
+		if n > len(entries) {
+			fmt.Fprintf(os.Stderr, "History index %d out of range (1-%d)\n", n, len(entries))
+			return 1
+		}
+		mgr := playback.New()
+		fmt.Printf("Resolving fresh stream for %q...\n", entries[n-1].DisplayName())
+		trk, err := mgr.PlayTrack(context.Background(), entries[n-1].Track)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playback error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Playing: %s\n", trk.DisplayName())
+		return 0
+	case "recent", "list", "ls":
+		limit := 20
+		if len(args) >= 2 {
+			if n, err := strconv.Atoi(strings.TrimSpace(args[1])); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		return listHistory(limit)
+	default:
+		// Allow `juke history 10` as shorthand for a limit.
+		if n, err := strconv.Atoi(action); err == nil && n > 0 {
+			return listHistory(n)
+		}
+		fmt.Fprintln(os.Stderr, "Usage: juke history [limit] | play <index> | clear")
+		return 1
+	}
+}
+
+func listHistory(limit int) int {
+	entries, err := history.Recent(limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "History error: %v\n", err)
+		return 1
+	}
+	if len(entries) == 0 {
+		fmt.Println("History is empty.")
+		return 0
+	}
+	for i, e := range entries {
+		fmt.Printf("%2d. %s%s  ×%d  %s\n",
+			i+1,
+			e.DisplayName(),
+			durationSuffix(e.Track),
+			e.PlayCount,
+			e.LastPlayed.Local().Format("2006-01-02 15:04"),
+		)
+	}
+	return 0
+}
+
+// --- liked -----------------------------------------------------------------
+
+func cmdLike(args []string) int {
+	var trk track.Track
+	if len(args) == 0 {
+		st, err := queue.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		if st.NowPlaying == nil {
+			fmt.Fprintln(os.Stderr, "Nothing is playing. Usage: juke like <query or URL>")
+			return 1
+		}
+		trk = *st.NowPlaying
+	} else {
+		query := strings.Join(args, " ")
+		fmt.Printf("Resolving metadata for %q...\n", query)
+		mgr := playback.New()
+		resolved, err := mgr.ResolveMetadata(context.Background(), query)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+			return 1
+		}
+		trk = resolved
+	}
+
+	added, err := playlist.Like(trk)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Like error: %v\n", err)
+		return 1
+	}
+	if added {
+		fmt.Printf("♥ Liked: %s\n", trk.DisplayName())
+	} else {
+		fmt.Printf("Already liked: %s\n", trk.DisplayName())
+	}
+	return 0
+}
+
+func cmdUnlike(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke unlike <index or query>")
+		return 1
+	}
+	removed, err := playlist.Unlike(strings.Join(args, " "))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Unlike error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Removed from Liked: %s\n", removed.DisplayName())
+	return 0
+}
+
+func cmdLiked() int {
+	liked, err := playlist.LoadLiked()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Liked error: %v\n", err)
+		return 1
+	}
+	if len(liked) == 0 {
+		fmt.Println("No liked tracks yet. Use `juke like <query or URL>` or press l in the TUI.")
+		return 0
+	}
+	printLikedList(liked)
+	return 0
+}
+
+func printLikedList(liked []playlist.LikedTrack) {
+	for i, item := range liked {
+		added := ""
+		if !item.AddedAt.IsZero() {
+			added = "  (added " + item.AddedAt.Local().Format("2006-01-02") + ")"
+		}
+		fmt.Printf("%2d. %s%s%s\n", i+1, item.DisplayName(), durationSuffix(item.Track), added)
+	}
+}
+
+// --- playlists -------------------------------------------------------------
+
+func cmdPlaylist(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke playlist list | create <name> | show <name> | add <name> <query or URL> | remove <name> <index or query> | delete <name>")
+		return 1
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+
+	switch action {
+	case "list", "ls":
+		liked, err := playlist.LoadLiked()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("%s (%d tracks) [built-in]\n", playlist.LikedName, len(liked))
+		lists, err := playlist.List()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		for _, pl := range lists {
+			fmt.Printf("%s (%d tracks)\n", pl.Name, len(pl.Tracks))
+		}
+		return 0
+
+	case "create":
+		name := strings.TrimSpace(strings.Join(rest, " "))
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist create <name>")
+			return 1
+		}
+		if err := playlist.Create(name); err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Created playlist %q\n", name)
+		return 0
+
+	case "show":
+		name := strings.TrimSpace(strings.Join(rest, " "))
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist show <name>")
+			return 1
+		}
+		if strings.EqualFold(name, playlist.LikedName) {
+			liked, err := playlist.LoadLiked()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+				return 1
+			}
+			fmt.Printf("Liked (%d tracks)\n", len(liked))
+			if len(liked) == 0 {
+				fmt.Println("  (empty)")
+			} else {
+				printLikedList(liked)
+			}
+			return 0
+		}
+		pl, err := playlist.Get(name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Playlist %q (%d tracks)\n", pl.Name, len(pl.Tracks))
+		if len(pl.Tracks) == 0 {
+			fmt.Println("  (empty)")
+			return 0
+		}
+		for i, trk := range pl.Tracks {
+			fmt.Printf("%2d. %s%s\n", i+1, trk.DisplayName(), durationSuffix(trk))
+		}
+		return 0
+
+	case "add":
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist add <name> <query or URL>   (quote names containing spaces)")
+			return 1
+		}
+		name := rest[0]
+		query := strings.Join(rest[1:], " ")
+		fmt.Printf("Resolving metadata for %q...\n", query)
+		mgr := playback.New()
+		trk, err := mgr.ResolveMetadata(context.Background(), query)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+			return 1
+		}
+		if strings.EqualFold(name, playlist.LikedName) {
+			added, err := playlist.Like(trk)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+				return 1
+			}
+			if added {
+				fmt.Printf("♥ Liked: %s\n", trk.DisplayName())
+			} else {
+				fmt.Printf("Already liked: %s\n", trk.DisplayName())
+			}
+			return 0
+		}
+		added, err := playlist.AddTrack(name, trk)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		if added {
+			fmt.Printf("Added to %q: %s\n", name, trk.DisplayName())
+		} else {
+			fmt.Printf("Already in %q: %s\n", name, trk.DisplayName())
+		}
+		return 0
+
+	case "remove", "rm":
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist remove <name> <index or query>   (quote names containing spaces)")
+			return 1
+		}
+		name := rest[0]
+		selector := strings.Join(rest[1:], " ")
+		if strings.EqualFold(name, playlist.LikedName) {
+			removed, err := playlist.Unlike(selector)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+				return 1
+			}
+			fmt.Printf("Removed from Liked: %s\n", removed.DisplayName())
+			return 0
+		}
+		removed, err := playlist.RemoveTrack(name, selector)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Removed from %q: %s\n", name, removed.DisplayName())
+		return 0
+
+	case "delete", "del":
+		name := strings.TrimSpace(strings.Join(rest, " "))
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist delete <name>")
+			return 1
+		}
+		if strings.EqualFold(name, playlist.LikedName) {
+			fmt.Fprintln(os.Stderr, "Playlist error: Liked is built-in and cannot be deleted; use `juke unlike <index or query>` to remove tracks.")
+			return 1
+		}
+		if err := playlist.Delete(name); err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Deleted playlist %q\n", name)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown playlist action %q\nUsage: juke playlist list | create <name> | show <name> | add <name> <query or URL> | remove <name> <index or query> | delete <name>\n", args[0])
+		return 1
+	}
+}
+
+// --- search / YouTube Music suggestions ------------------------------------
+
+func cmdSearch(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke search <query>")
+		return 1
+	}
+	query := strings.Join(args, " ")
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	results, err := resolver.SearchMusic(ctx, query, 10)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Search error: %v\n", err)
+		return 1
+	}
+	if len(results) == 0 {
+		fmt.Println("No suggestions found.")
+		return 0
+	}
+	for i, trk := range results {
+		fmt.Printf("%2d. %s%s\n", i+1, trk.DisplayName(), durationSuffix(trk))
+		if trk.Query != "" {
+			fmt.Printf("    %s\n", trk.Query)
+		}
+	}
+	return 0
+}
+
+// --- formatting helpers ----------------------------------------------------
+
+func durationSuffix(trk track.Track) string {
+	if trk.Duration <= 0 {
+		return ""
+	}
+	return " [" + track.FormatDuration(trk.Duration) + "]"
+}
+
+// formatProgressBar renders a snapshot playhead bar for `juke status`.
+func formatProgressBar(width int, pos, dur time.Duration) string {
+	if width < 3 {
+		width = 3
+	}
+	ratio := 0.0
+	if dur > 0 {
+		ratio = float64(pos) / float64(dur)
+	}
+	if ratio < 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	trackW := width - 1
+	filled := int(ratio * float64(trackW))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > trackW {
+		filled = trackW
+	}
+	bar := strings.Repeat("█", filled) + "●" + strings.Repeat("░", trackW-filled)
+	return fmt.Sprintf("[%s] %s / %s",
+		bar,
+		track.FormatDuration(pos),
+		track.FormatDuration(dur),
+	)
+}
+
+func printUsage() {
+	fmt.Println(`juke - terminal music player (stream-only, yt-dlp + mpv)
+
+Usage:
+  juke [tui]                                      Interactive Quick-Access TUI
+  juke play <query or URL>                        Resolve fresh stream and play
+  juke play --playlist <name>                     Play a local playlist (or "Liked")
+  juke play --liked                               Play the Liked list
+  juke pause | stop | status | reset              Playback controls
+  juke seek <+seconds|-seconds|seconds>           Move the playhead (e.g. +5, -5, 60)
+  juke next | prev                                Move through the queue
+  juke queue add <query or URL>                   Add track metadata to the queue
+  juke queue list                                 Show queue
+  juke queue remove <index>                       Remove a queue item (1-based)
+  juke queue clear                                Empty the queue
+  juke history [limit]                            Recent played tracks
+  juke history play <index>                       Replay from history (fresh stream)
+  juke history clear                              Clear history
+  juke like [query or URL]                        Like current track or resolve a query
+  juke unlike <index or query>                    Remove from Liked
+  juke liked                                      List Liked tracks
+  juke playlist list                              List Liked and playlists
+  juke playlist create <name>                     Create a playlist
+  juke playlist show <name>                       Show playlist tracks
+  juke playlist add <name> <query or URL>         Add a track metadata entry
+  juke playlist remove <name> <index or query>    Remove a track
+  juke playlist delete <name>                     Delete a playlist
+  juke search <query>                             YouTube Music suggestions
+  juke help                                       Show this help
+
+TUI hotkeys: 1-5 tabs · / search · space pause · n/p next/prev · s stop
+             [ ] seek ±5s · l like · enter play · a queue · d remove (queue)
+             c clear (queue/history) · r refresh · q quit`)
+}
