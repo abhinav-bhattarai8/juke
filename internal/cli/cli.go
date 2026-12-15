@@ -1233,8 +1233,8 @@ func cmdWatch(args []string) int {
 		resolved track.Track
 		lastErr  error
 	)
-	for _, clientProfile := range resolver.DefaultPlayerClients {
-		attemptCtx, attemptCancel := context.WithTimeout(ctx, 12*time.Second)
+	for _, clientProfile := range resolver.VideoPlayerClients {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 18*time.Second)
 		trk, err := resolver.ResolveVideoWithClient(attemptCtx, target, clientProfile)
 		attemptCancel()
 		if err != nil {

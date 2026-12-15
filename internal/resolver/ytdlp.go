@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os/exec"
 	"strconv"
@@ -22,6 +24,17 @@ var DefaultPlayerClients = []string{
 	"",
 	"android_vr",
 	"mweb",
+}
+
+// VideoPlayerClients lists yt-dlp client profiles tried when resolving video.
+// Each candidate is preflighted against googlevideo before being returned, so
+// profiles that produce HTTP 403 URLs are skipped automatically.
+var VideoPlayerClients = []string{
+	"",
+	"web",
+	"mweb",
+	"tv",
+	"android_vr",
 }
 
 type ytdlpFormat struct {
@@ -389,6 +402,20 @@ func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (tr
 		}
 	}
 
+	// Preflight both stream URLs; a 403 here would make mpv exit instantly.
+	// Returning an error lets the caller try the next client profile.
+	if len(audioHeaders) == 0 {
+		audioHeaders = videoHeaders
+	}
+	if err := preflightMediaURL(ctx, videoURL, videoHeaders, "video"); err != nil {
+		return track.Track{}, err
+	}
+	if strings.TrimSpace(audioURL) != "" {
+		if err := preflightMediaURL(ctx, audioURL, audioHeaders, "audio"); err != nil {
+			return track.Track{}, err
+		}
+	}
+
 	return track.Track{
 		Title:            title,
 		Artist:           artist,
@@ -400,6 +427,70 @@ func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (tr
 		AudioURL:         audioURL,
 		AudioHTTPHeaders: audioHeaders,
 	}, nil
+}
+
+// preflightMediaURL performs a tiny ranged GET with the stream's headers to
+// make sure googlevideo will actually serve the URL. Transient 403s are retried
+// briefly, mirroring the audio player's load retry behavior.
+func preflightMediaURL(ctx context.Context, rawURL string, headers map[string]string, kind string) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return nil
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	delays := []time.Duration{0, 500 * time.Millisecond, 1000 * time.Millisecond}
+	var lastErr error
+
+	for i, delay := range delays {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return fmt.Errorf("build %s preflight request: %w", kind, err)
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		for k, v := range headers {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			switch strings.ToLower(k) {
+			case "host", "content-length", "connection", "accept-encoding", "range":
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("%s stream preflight failed: %w", kind, err)
+			if i < len(delays)-1 {
+				continue
+			}
+			return lastErr
+		}
+		code := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16))
+		_ = resp.Body.Close()
+		if code >= 200 && code < 300 {
+			return nil
+		}
+		lastErr = fmt.Errorf("%s stream rejected with HTTP %d", kind, code)
+		if code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500 {
+			if i < len(delays)-1 {
+				continue
+			}
+		}
+		return lastErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("unknown preflight error")
+	}
+	return lastErr
 }
 
 // extractVideoStreams picks the best video URL and optional separate audio URL

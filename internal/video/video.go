@@ -23,6 +23,7 @@ type Session struct {
 	pipePath string
 	done     chan error
 	title    string
+	started  time.Time
 }
 
 func sanitizeUser() string {
@@ -112,6 +113,7 @@ func Start(videoURL string, videoHeaders map[string]string, audioURL string, aud
 		pipePath: pipePath,
 		done:     make(chan error, 1),
 		title:    title,
+		started:  time.Now(),
 	}
 	go func() {
 		err := cmd.Wait()
@@ -148,6 +150,15 @@ func (s *Session) Title() string {
 		return ""
 	}
 	return s.title
+}
+
+// ShortLived reports whether the session ended almost immediately after start,
+// which usually means mpv failed to load the stream.
+func (s *Session) ShortLived() bool {
+	if s == nil {
+		return false
+	}
+	return time.Since(s.started) < 2*time.Second
 }
 
 // Exited reports whether the mpv process has ended (finished or window closed).
