@@ -18,9 +18,9 @@ const FileName = "config.json"
 
 // Options accepted by the config command and TUI.
 var (
-	ThemeChoices      = []string{"neon", "ocean", "sunset", "matrix", "retro", "mono"}
-	VisualizerChoices = []string{"bars", "blocks", "wave", "off"}
-	SpinnerChoices    = []string{"vinyl", "dots", "off"}
+	ThemeChoices      = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "mono"}
+	VisualizerChoices = []string{"bars", "blocks", "wave", "dots", "spectrum", "off"}
+	SpinnerChoices    = []string{"vinyl", "dots", "tape", "off"}
 	SourceChoices     = []string{"auto", "youtube-music", "youtube", "soundcloud"}
 	FormatChoices     = []string{"best", "mp3", "m4a", "opus", "flac"}
 	VideoFeelChoices  = []string{"auto", "on", "off"}
