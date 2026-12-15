@@ -37,9 +37,6 @@ func TestNormalizeAndSet(t *testing.T) {
 	if err := Set(&cfg, "shuffle", "on"); err != nil || !cfg.Shuffle {
 		t.Fatalf("Set shuffle = %v, cfg.Shuffle = %v", err, cfg.Shuffle)
 	}
-	if err := Set(&cfg, "video_feel", "on"); err != nil || cfg.VideoFeel != "on" {
-		t.Fatalf("Set video_feel = %v, cfg.VideoFeel = %q", err, cfg.VideoFeel)
-	}
 	if err := Set(&cfg, "repeat", "sometimes"); err == nil {
 		t.Fatal("expected error for invalid repeat")
 	}

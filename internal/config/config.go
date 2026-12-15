@@ -23,7 +23,6 @@ var (
 	SpinnerChoices    = []string{"vinyl", "dots", "tape", "off"}
 	SourceChoices     = []string{"auto", "youtube-music", "youtube", "soundcloud"}
 	FormatChoices     = []string{"best", "mp3", "m4a", "opus", "flac"}
-	VideoFeelChoices  = []string{"auto", "on", "off"}
 	RepeatChoices     = []string{"off", "all", "one"}
 )
 
@@ -32,7 +31,6 @@ type Config struct {
 	Theme          string `json:"theme"`
 	Visualizer     string `json:"visualizer"`
 	Spinner        string `json:"spinner"`
-	VideoFeel      string `json:"video_feel"`
 	DownloadDir    string `json:"download_dir"`
 	DownloadFormat string `json:"download_format"`
 	DefaultSource  string `json:"default_source"`
@@ -47,7 +45,6 @@ func Defaults() Config {
 		Theme:          "neon",
 		Visualizer:     "bars",
 		Spinner:        "vinyl",
-		VideoFeel:      "auto",
 		DownloadDir:    DefaultDownloadDir(),
 		DownloadFormat: "best",
 		DefaultSource:  "auto",
@@ -87,7 +84,6 @@ func Normalize(cfg Config) Config {
 	cfg.Theme = normalizeChoice(cfg.Theme, ThemeChoices, "neon")
 	cfg.Visualizer = normalizeChoice(cfg.Visualizer, VisualizerChoices, "bars")
 	cfg.Spinner = normalizeChoice(cfg.Spinner, SpinnerChoices, "vinyl")
-	cfg.VideoFeel = normalizeChoice(cfg.VideoFeel, VideoFeelChoices, "auto")
 	cfg.DownloadFormat = normalizeChoice(cfg.DownloadFormat, FormatChoices, "best")
 	cfg.DefaultSource = normalizeChoice(cfg.DefaultSource, SourceChoices, "auto")
 	cfg.Repeat = normalizeChoice(cfg.Repeat, RepeatChoices, "off")
@@ -110,7 +106,7 @@ func normalizeChoice(value string, allowed []string, fallback string) string {
 
 // Keys returns the supported config keys in display order.
 func Keys() []string {
-	return []string{"theme", "visualizer", "spinner", "video_feel", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
+	return []string{"theme", "visualizer", "spinner", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
 }
 
 // Value returns the printable value for key.
@@ -122,8 +118,6 @@ func Value(cfg Config, key string) (string, error) {
 		return cfg.Visualizer, nil
 	case "spinner":
 		return cfg.Spinner, nil
-	case "video_feel":
-		return cfg.VideoFeel, nil
 	case "download_dir":
 		return cfg.DownloadDir, nil
 	case "download_format":
@@ -163,12 +157,6 @@ func Set(cfg *Config, key, value string) error {
 			return fmt.Errorf("invalid spinner %q (valid: %s)", value, strings.Join(SpinnerChoices, ", "))
 		}
 		cfg.Spinner = choice
-	case "video_feel":
-		choice := normalizeChoice(v, VideoFeelChoices, "")
-		if choice == "" {
-			return fmt.Errorf("invalid video_feel %q (valid: %s)", value, strings.Join(VideoFeelChoices, ", "))
-		}
-		cfg.VideoFeel = choice
 	case "download_dir":
 		if v == "" {
 			return fmt.Errorf("download_dir cannot be empty")

@@ -44,8 +44,8 @@ const (
 
 var tabNames = [tabCount]string{"Now", "Search", "Queue", "Lib", "Hist", "Lyrics", "Setup"}
 
-// Animation tick interval drives the beat visualizer, spinner and VHS
-// tracking noise. mpv status/progress is polled every statusEveryTicks ticks.
+// Animation tick interval drives the visualizer and spinner. mpv
+// status/progress is polled every statusEveryTicks ticks.
 const (
 	tickInterval     = 180 * time.Millisecond
 	statusEveryTicks = 5
@@ -65,7 +65,6 @@ const (
 	setTheme = iota
 	setVisualizer
 	setSpinner
-	setVideoFeel
 	setSource
 	setFormat
 	setRepeat
@@ -79,7 +78,6 @@ var settingLabels = [settingsCount]string{
 	"Theme",
 	"Visualizer",
 	"Spinner",
-	"Retro video feel",
 	"Default source",
 	"Download format",
 	"Repeat",
@@ -1537,8 +1535,6 @@ func (m *Model) settingValue(row int) string {
 		return m.cfg.Visualizer
 	case setSpinner:
 		return m.cfg.Spinner
-	case setVideoFeel:
-		return m.cfg.VideoFeel
 	case setSource:
 		return m.cfg.DefaultSource
 	case setFormat:
@@ -1614,11 +1610,6 @@ func (m *Model) cycleSetting(delta int) tea.Cmd {
 		m.cfg.Spinner = cycleChoice(m.cfg.Spinner, config.SpinnerChoices, delta)
 		if m.persistConfig() {
 			m.setNotice("Spinner: " + m.cfg.Spinner)
-		}
-	case setVideoFeel:
-		m.cfg.VideoFeel = cycleChoice(m.cfg.VideoFeel, config.VideoFeelChoices, delta)
-		if m.persistConfig() {
-			m.setNotice("Retro video feel: " + m.cfg.VideoFeel)
 		}
 	case setSource:
 		m.cfg.DefaultSource = cycleChoice(m.cfg.DefaultSource, config.SourceChoices, delta)

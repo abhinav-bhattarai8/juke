@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
 	"juke/internal/history"
@@ -21,7 +22,7 @@ import (
 //
 // Themes live in Model.theme so the Setup dashboard can switch palettes live.
 // "mono" uses reverse-video selection and no colors; the rest are built for
-// high contrast on dark terminals. "retro" is a CRT/VHS palette.
+// high contrast on dark terminals. "retro" is an amber/green retro palette.
 
 type themeStyles struct {
 	Name        string
@@ -164,10 +165,27 @@ func padLeft(s string, width int) string {
 	return strings.Repeat(" ", width-runewidth.StringWidth(s)) + s
 }
 
-// padDisplay pads an ANSI-styled string with spaces to width terminal cells.
+// truncateStyled cuts an ANSI-styled string to width terminal cells without
+// corrupting escape sequences. Use this instead of truncate for styled text.
+func truncateStyled(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	return ansi.Truncate(s, width, "…")
+}
+
+// padDisplay truncates if needed and pads an ANSI-styled string with spaces to
+// exactly width terminal cells. Keeping every rendered line within the pane
+// width is what prevents terminal wrapping/flicker in split view.
 func padDisplay(s string, width int) string {
 	if width <= 0 {
 		return ""
+	}
+	if lipgloss.Width(s) > width {
+		s = ansi.Truncate(s, width, "")
 	}
 	diff := width - lipgloss.Width(s)
 	if diff > 0 {
@@ -176,12 +194,17 @@ func padDisplay(s string, width int) string {
 	return s
 }
 
-// centerLine centers an ANSI-styled line using its display width.
+// centerLine centers an ANSI-styled line using its display width, truncating
+// safely if it is wider than the available space.
 func centerLine(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
 	sw := lipgloss.Width(s)
+	if sw > width {
+		s = ansi.Truncate(s, width, "…")
+		sw = lipgloss.Width(s)
+	}
 	if sw >= width {
 		return s
 	}
@@ -251,22 +274,43 @@ func (m *Model) View() string {
 	}
 	w, h := m.width, m.height
 
-	top := m.renderTopBar(w)
-	separator := m.theme.Divider.Render(strings.Repeat("─", maxInt(1, w)))
+	// Keep every rendered line at most w-1 cells wide so it can never
+	// auto-wrap on the terminal's last column (which causes scrolling and
+	// flicker, especially with side-by-side panes).
+	bodyW := w - 1
+	if bodyW < 1 {
+		bodyW = w
+	}
+	top := m.renderTopBar(bodyW)
+	separator := m.theme.Divider.Render(strings.Repeat("─", maxInt(1, bodyW)))
 	// top(1) + sep(1) + body + sep(1) + notice(1) + keys(1) = body + 5.
 	bodyHeight := h - 5
 	if bodyHeight < 1 {
 		bodyHeight = 1
 	}
 
+	// Keep the search text input inside its single/split pane width.
+	inputPaneW := bodyW
+	if m.split && bodyW >= 48 {
+		inputPaneW = (bodyW - 3) / 2
+	}
+	inputW := inputPaneW - 12
+	if inputW < 8 {
+		inputW = 8
+	}
+	if inputW > 70 {
+		inputW = 70
+	}
+	m.searchInput.Width = inputW
+
 	var body string
 	if m.modal != modalNone {
-		body = m.renderModalBody(w, bodyHeight)
+		body = m.renderModalBody(bodyW, bodyHeight)
 	} else {
-		body = m.renderMainBody(w, bodyHeight)
+		body = m.renderMainBody(bodyW, bodyHeight)
 	}
-	notice := m.renderNotice(w)
-	keys := m.theme.Dim.Render(truncate(m.keyHints(), maxInt(1, w)))
+	notice := m.renderNotice(bodyW)
+	keys := m.theme.Dim.Render(truncate(m.keyHints(), maxInt(1, bodyW)))
 	return strings.Join([]string{top, separator, body, separator, notice, keys}, "\n")
 }
 
@@ -294,7 +338,12 @@ func (m *Model) renderTopBar(w int) string {
 // controlled by focusPane.
 func (m *Model) renderMainBody(w, h int) string {
 	if !m.split || w < 48 {
-		return strings.Join(padLines(m.renderViewTab(m.tab, w, h), h), "\n")
+		lines := padLines(m.renderViewTab(m.tab, w, h), h)
+		// Defensive ANSI-safe clamp: no view can ever emit an over-wide line.
+		for i := range lines {
+			lines[i] = truncateStyled(lines[i], w)
+		}
+		return strings.Join(lines, "\n")
 	}
 	leftTab, rightTab := m.tab, m.splitTab
 	leftFocused := true
@@ -351,30 +400,6 @@ func (m *Model) renderViewTab(tab, w, h int) []string {
 
 // --- Animated player pieces ------------------------------------------------
 
-// videoFeelActive reports whether the retro VHS/CRT panel should render for the
-// current track. "auto" triggers for tracks flagged as video (YouTube,
-// YouTube Music, Vimeo, or yt-dlp formats with video), with a URL fallback.
-func (m *Model) videoFeelActive() bool {
-	switch strings.ToLower(strings.TrimSpace(m.cfg.VideoFeel)) {
-	case "off":
-		return false
-	case "on":
-		return true
-	}
-	if m.nowPlaying == nil {
-		return false
-	}
-	if m.nowPlaying.Video {
-		return true
-	}
-	q := strings.ToLower(m.nowPlaying.Query)
-	return strings.Contains(q, "youtube.com/watch") ||
-		strings.Contains(q, "youtu.be/") ||
-		strings.Contains(q, "music.youtube.com/watch") ||
-		strings.Contains(q, "vimeo.com/") ||
-		strings.Contains(q, "/video/")
-}
-
 func spinnerFrames(style string) []string {
 	switch style {
 	case "dots":
@@ -414,23 +439,6 @@ func (m *Model) previewSpinnerGlyph() string {
 		return "♪"
 	}
 	return frames[m.tickCount%len(frames)]
-}
-
-// trackingNoise returns a shifting VHS-style tracking artifact pattern.
-func trackingNoise(frame, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	pattern := []rune("░▒▓█▓▒")
-	var b strings.Builder
-	offset := frame % len(pattern)
-	if offset < 0 {
-		offset += len(pattern)
-	}
-	for i := 0; i < width; i++ {
-		b.WriteRune(pattern[(i+offset)%len(pattern)])
-	}
-	return b.String()
 }
 
 // marquee horizontally scrolls text that is wider than maxWidth, looping with
@@ -731,72 +739,6 @@ func (m *Model) waveLines(cols, rows, frame int, active bool) []string {
 	return out
 }
 
-// renderVHSFrame wraps the selected visualization (or a tracking-noise screen
-// when visualizer is off) in a retro CRT/VHS panel with OSD and timecode.
-func (m *Model) renderVHSFrame(w int, style string, active bool) []string {
-	innerW := w - 4
-	if innerW > 56 {
-		innerW = 56
-	}
-	if innerW < 16 {
-		innerW = 16
-	}
-	top := m.theme.Accent.Render("╔" + strings.Repeat("═", innerW) + "╗")
-	bottom := m.theme.Accent.Render("╚" + strings.Repeat("═", innerW) + "╝")
-	lines := []string{top}
-
-	osd := " ▶ PLAY SP"
-	switch m.state {
-	case player.StatePaused:
-		osd = " ⏸ PAUSE SP"
-	case player.StateIdle, player.StateNotRunning:
-		osd = " ■ STOP SP"
-	}
-	noise := trackingNoise(m.animFrame, 5)
-	rightOSD := noise + " "
-	gap := innerW - runewidth.StringWidth(osd) - runewidth.StringWidth(rightOSD)
-	if gap < 1 {
-		gap = 1
-	}
-	if runewidth.StringWidth(osd)+gap+runewidth.StringWidth(rightOSD) > innerW {
-		lines = append(lines, m.theme.Accent.Render("║")+m.theme.Green.Render(truncate(osd, innerW))+m.theme.Accent.Render("║"))
-	} else {
-		inner := m.theme.Green.Render(osd) + strings.Repeat(" ", gap) + m.theme.Amber.Render(rightOSD)
-		lines = append(lines, m.theme.Accent.Render("║")+inner+m.theme.Accent.Render("║"))
-	}
-
-	cols := innerW - 2
-	var viz []string
-	if style == "off" {
-		for r := 0; r < 3; r++ {
-			viz = append(viz, m.theme.Dim.Render(trackingNoise(m.animFrame+r*3, cols)))
-		}
-	} else {
-		viz = m.renderVisualizerLines(style, cols, 3, m.animFrame, active)
-		for len(viz) < 3 {
-			viz = append(viz, strings.Repeat(" ", cols))
-		}
-	}
-	for _, v := range viz {
-		lines = append(lines, m.theme.Accent.Render("║")+" "+padDisplay(v, cols)+" "+m.theme.Accent.Render("║"))
-	}
-
-	timecode := " " + track.FormatDuration(m.position) + " / " + track.FormatDuration(m.duration)
-	rightTC := "SP  "
-	gap = innerW - runewidth.StringWidth(timecode) - runewidth.StringWidth(rightTC)
-	if gap < 1 {
-		gap = 1
-	}
-	if runewidth.StringWidth(timecode)+gap+runewidth.StringWidth(rightTC) > innerW {
-		lines = append(lines, m.theme.Accent.Render("║")+m.theme.Dim.Render(truncate(timecode, innerW))+m.theme.Accent.Render("║"))
-	} else {
-		innerTC := m.theme.Dim.Render(timecode) + strings.Repeat(" ", gap) + m.theme.Amber.Render(rightTC)
-		lines = append(lines, m.theme.Accent.Render("║")+innerTC+m.theme.Accent.Render("║"))
-	}
-	lines = append(lines, bottom)
-	return lines
-}
-
 // --- Footer ----------------------------------------------------------------
 
 func (m *Model) renderNotice(w int) string {
@@ -841,7 +783,7 @@ func (m *Model) keyHints() string {
 // --- Main Now Playing screen ----------------------------------------------
 
 // viewNow is the big player screen. It shows only the single chosen
-// visualization (or a VHS panel for video tracks) and no duplicated strips.
+// visualization and no duplicated strips.
 func (m *Model) viewNow(w, h int) []string {
 	if w < 1 {
 		return nil
@@ -871,7 +813,7 @@ func (m *Model) viewNow(w, h int) []string {
 
 	lines := make([]string, 0, h)
 
-	useBigArt := h >= 19 && w >= 24
+	useBigArt := h >= 19 && w >= 17
 	var art []string
 	if useBigArt {
 		art = m.bigRecordArtLines()
@@ -935,8 +877,8 @@ func (m *Model) viewNow(w, h int) []string {
 	if m.cfg.Shuffle {
 		badges = append(badges, m.theme.Amber.Render("shuffle"))
 	}
-	if m.videoFeelActive() {
-		badges = append(badges, m.theme.Green.Render("VHS"))
+	if np.Video {
+		badges = append(badges, m.theme.Dim.Render("video"))
 	}
 	lines = append(lines, centerLine(strings.Join(badges, m.theme.Divider.Render(" · ")), w))
 
@@ -960,13 +902,7 @@ func (m *Model) viewNow(w, h int) []string {
 
 	// The single visualization for this track.
 	vizStyle := m.cfg.Visualizer
-	if m.videoFeelActive() {
-		lines = append(lines, "")
-		vhs := m.renderVHSFrame(w, vizStyle, active)
-		for _, l := range vhs {
-			lines = append(lines, centerLine(l, w))
-		}
-	} else if vizStyle != "off" {
+	if vizStyle != "off" {
 		cols := w - 4
 		if cols > 48 {
 			cols = 48
@@ -1029,19 +965,24 @@ func (m *Model) viewSearch(w, h int) []string {
 		if q == "" {
 			q = "(empty)"
 		}
-		lines = append(lines, m.theme.Accent.Render("Search ")+m.theme.Now.Render(truncate(q, maxInt(1, w-14)))+m.theme.Dim.Render("  / to edit"))
+		qMax := w - 7 - 11 // "Search " + "  / to edit"
+		if qMax < 1 {
+			qMax = 1
+		}
+		lines = append(lines, m.theme.Accent.Render("Search ")+m.theme.Now.Render(truncate(q, qMax))+m.theme.Dim.Render("  / to edit"))
 	}
-	sourceLine := m.theme.Amber.Render("Source: " + resolver.SourceLabel(m.searchSource))
-	lines = append(lines, truncate(sourceLine, maxInt(1, w-1)))
+	sourcePlain := truncate("Source: "+resolver.SourceLabel(m.searchSource), maxInt(1, w-1))
+	lines = append(lines, m.theme.Amber.Render(sourcePlain))
 
 	if m.searching {
-		lines = append(lines, "", m.theme.Amber.Render("Searching "+resolver.SourceLabel(m.searchSource)+"…"))
+		msg := truncate("Searching "+resolver.SourceLabel(m.searchSource)+"…", maxInt(1, w-1))
+		lines = append(lines, "", m.theme.Amber.Render(msg))
 		return lines
 	}
 	if len(m.searchResults) == 0 {
 		lines = append(lines, "",
-			m.theme.Dim.Render("No suggestions yet."),
-			m.theme.Dim.Render("Sources: YouTube Music, YouTube, SoundCloud, or Auto fallback."),
+			m.theme.Dim.Render(truncate("No suggestions yet.", maxInt(1, w-1))),
+			m.theme.Dim.Render(truncate("Sources: YouTube Music, YouTube, SoundCloud, or Auto fallback.", maxInt(1, w-1))),
 		)
 		return lines
 	}
@@ -1080,9 +1021,9 @@ func (m *Model) viewQueue(w, h int) []string {
 
 	if len(m.queueState.Items) == 0 {
 		lines = append(lines, "",
-			m.theme.Dim.Render("Queue is empty."),
-			m.theme.Dim.Render("Add tracks with: juke queue add <query or URL>"),
-			m.theme.Dim.Render("Or search in the TUI (2) and press a on a suggestion."),
+			m.theme.Dim.Render(truncate("Queue is empty.", maxInt(1, w-1))),
+			m.theme.Dim.Render(truncate("Add tracks with: juke queue add <query or URL>", maxInt(1, w-1))),
+			m.theme.Dim.Render(truncate("Or search in the TUI (2) and press a on a suggestion.", maxInt(1, w-1))),
 		)
 		return lines
 	}
@@ -1113,7 +1054,7 @@ func (m *Model) viewHistory(w, h int) []string {
 	lines = append(lines, m.theme.Accent.Render(truncate(title, maxInt(1, w-1))))
 
 	if len(m.historyEntries) == 0 {
-		lines = append(lines, "", m.theme.Dim.Render("No history yet. Played tracks are logged automatically."))
+		lines = append(lines, "", m.theme.Dim.Render(truncate("No history yet. Played tracks are logged automatically.", maxInt(1, w-1))))
 		return lines
 	}
 
@@ -1140,11 +1081,11 @@ func (m *Model) viewLyrics(w, h int) []string {
 	lines = append(lines, m.theme.Accent.Render(truncate(title, maxInt(1, w-1))))
 
 	if m.nowPlaying == nil {
-		lines = append(lines, "", m.theme.Dim.Render("Nothing playing. Start a track and its lyrics will load here."))
+		lines = append(lines, "", m.theme.Dim.Render(truncate("Nothing playing. Start a track and its lyrics will load here.", maxInt(1, w-1))))
 		return lines
 	}
 	if m.lyricsLoading {
-		lines = append(lines, "", m.theme.Amber.Render("Fetching lyrics from LRCLIB…"))
+		lines = append(lines, "", m.theme.Amber.Render(truncate("Fetching lyrics from LRCLIB…", maxInt(1, w-1))))
 		return lines
 	}
 	if m.lyricsErr != "" {
@@ -1154,17 +1095,17 @@ func (m *Model) viewLyrics(w, h int) []string {
 		return lines
 	}
 	if m.lyricsResult == nil {
-		lines = append(lines, "", m.theme.Dim.Render("No lyrics loaded."))
+		lines = append(lines, "", m.theme.Dim.Render(truncate("No lyrics loaded.", maxInt(1, w-1))))
 		return lines
 	}
 
 	res := *m.lyricsResult
 	if res.Empty() {
-		lines = append(lines, "", m.theme.Dim.Render("No lyrics returned for this track."))
+		lines = append(lines, "", m.theme.Dim.Render(truncate("No lyrics returned for this track.", maxInt(1, w-1))))
 		return lines
 	}
 	if res.Instrumental && len(res.Lines) == 0 && strings.TrimSpace(res.PlainLyrics) == "" {
-		lines = append(lines, "", m.theme.Amber.Render("Instrumental track — no lyrics."))
+		lines = append(lines, "", m.theme.Amber.Render(truncate("Instrumental track — no lyrics.", maxInt(1, w-1))))
 		return lines
 	}
 
@@ -1219,7 +1160,7 @@ func (m *Model) viewLyrics(w, h int) []string {
 
 	plain := plainLyricLines(res)
 	if len(plain) == 0 {
-		lines = append(lines, "", m.theme.Dim.Render("No lyric text available."))
+		lines = append(lines, "", m.theme.Dim.Render(truncate("No lyric text available.", maxInt(1, w-1))))
 		return lines
 	}
 	start := m.lyricsScroll
@@ -1262,8 +1203,8 @@ func plainLyricLines(res lyrics.Result) []string {
 
 func (m *Model) viewSettings(w, h int) []string {
 	lines := []string{
-		m.theme.Accent.Render("SETUP DASHBOARD"),
-		m.theme.Dim.Render("Changes save to config.json immediately."),
+		m.theme.Accent.Render(truncate("SETUP DASHBOARD", maxInt(1, w-1))),
+		m.theme.Dim.Render(truncate("Changes save to config.json immediately.", maxInt(1, w-1))),
 	}
 
 	// Preview block: spinning glyph, chosen visualizer and palette swatches.
@@ -1291,7 +1232,7 @@ func (m *Model) viewSettings(w, h int) []string {
 	} else {
 		swatches = m.theme.Dim.Render("monochrome theme")
 	}
-	preview = append(preview, " "+truncate(swatches, maxInt(1, w-2)))
+	preview = append(preview, " "+truncateStyled(swatches, maxInt(1, w-2)))
 
 	if len(preview) > h-len(lines)-4 {
 		preview = nil
@@ -1383,7 +1324,7 @@ func (m *Model) modalBox(w int) string {
 		lines = append(lines,
 			m.theme.Accent.Render(truncate(title, innerW)),
 			"",
-			m.modalInput.View(),
+			truncateStyled(m.modalInput.View(), innerW),
 		)
 		if m.modalErr != "" {
 			lines = append(lines, "", m.theme.Pink.Render(truncate(m.modalErr, innerW)))
@@ -1407,7 +1348,7 @@ func (m *Model) modalBox(w int) string {
 		lines = append(lines,
 			m.theme.Accent.Render(truncate(title, innerW)),
 			"",
-			m.modalInput.View(),
+			truncateStyled(m.modalInput.View(), innerW),
 		)
 		if m.modalErr != "" {
 			lines = append(lines, "", m.theme.Pink.Render(truncate(m.modalErr, innerW)))
@@ -1505,7 +1446,11 @@ func collectionIcon(c collection) string {
 
 func (m *Model) viewLibrary(w, h int) []string {
 	if len(m.libraryCollections) == 0 {
-		return []string{m.theme.Accent.Render("Library"), "", m.theme.Dim.Render("No collections available.")}
+		return []string{
+			m.theme.Accent.Render(truncate("Library", maxInt(1, w-1))),
+			"",
+			m.theme.Dim.Render(truncate("No collections available.", maxInt(1, w-1))),
+		}
 	}
 	if w < 32 {
 		return m.viewLibrarySinglePane(w, h)

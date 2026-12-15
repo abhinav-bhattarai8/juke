@@ -1,11 +1,14 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
+	"juke/internal/lyrics"
 	"juke/internal/player"
 	"juke/internal/playlist"
 	"juke/internal/queue"
@@ -130,11 +133,7 @@ func TestPlaylistModalsAndVisualizerStates(t *testing.T) {
 		t.Fatalf("new playlist with track not found: %+v", m.libraryCollections)
 	}
 
-	// Every visualizer style should render content while playing, and the VHS
-	// frame should wrap the chosen style without panics.
-	if len(m.renderVHSFrame(80, m.cfg.Visualizer, true)) == 0 {
-		t.Fatal("VHS frame empty")
-	}
+	// Every visualizer style should render content while playing.
 	for _, style := range []string{"bars", "blocks", "wave", "dots", "spectrum"} {
 		m.cfg.Visualizer = style
 		lines := m.renderVisualizerLines(style, 40, 4, 7, true)
@@ -203,11 +202,108 @@ func TestSplitViewAndMarquee(t *testing.T) {
 	}
 }
 
+func assertLinesFitWidth(t *testing.T, m *Model, label string) {
+	t.Helper()
+	out := m.View()
+	for i, line := range strings.Split(out, "\n") {
+		if w := lipgloss.Width(line); w > m.width {
+			t.Fatalf("%s line %d width %d exceeds terminal width %d: %q", label, i, w, m.width, line)
+		}
+	}
+}
+
+func TestRenderedLinesFitWidthSingleAndSplit(t *testing.T) {
+	m := testModel(t)
+	_ = queue.SetNowPlaying(track.Track{
+		Title:  "A Very Long Song Title That Should Scroll Across The Big Player Screen Without Wrapping",
+		Artist: "Some Artist With A Reasonably Long Name",
+		Query:  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		Video:  true,
+	})
+	if err := playlist.Create("A Playlist With A Longish Name"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := playlist.AddTrack("A Playlist With A Longish Name", track.Track{Title: "Song A", Artist: "Artist A", Query: "https://music.youtube.com/watch?v=dQw4w9WgXcQ"}); err != nil {
+		t.Fatal(err)
+	}
+	m.reloadAll()
+	m.state = player.StatePlaying
+	m.position = 30_000_000_000
+	m.duration = 180_000_000_000
+	m.lyricsResult = &lyrics.Result{
+		Lines: []lyrics.Line{
+			{Time: 20_000_000_000, Text: "A long lyric line that should be truncated safely inside a narrow split pane without wrapping or breaking colors"},
+			{Time: 40_000_000_000, Text: "Second line"},
+		},
+	}
+	m.lyricsTrackKey = m.nowPlaying.Identity()
+
+	for _, width := range []int{60, 80, 100, 132} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 32})
+		for tab := 0; tab < tabCount; tab++ {
+			m.tab = tab
+			assertLinesFitWidth(t, m, fmt.Sprintf("single tab %d width %d", tab, width))
+		}
+		// Split Now + Lyrics and Search + Library with animated content.
+		m.split = true
+		m.focusPane = 0
+		m.tab = tabNow
+		m.splitTab = tabLyrics
+		assertLinesFitWidth(t, m, fmt.Sprintf("split now+lyrics width %d", width))
+		m.tab = tabSearch
+		m.splitTab = tabLibrary
+		m.searchInputFocused = true
+		m.searchInput.SetValue("a fairly long search query for narrow panes")
+		assertLinesFitWidth(t, m, fmt.Sprintf("split search+library width %d", width))
+		m.searchInputFocused = false
+		m.split = false
+	}
+}
+
+func TestSearchListNavigationStaysInsideViewport(t *testing.T) {
+	m := testModel(t)
+	m.tab = tabSearch
+	m.searchInput.SetValue("a very long search query that used to overflow the header line when blurred")
+	m.searchInputFocused = false
+	for i := 0; i < 30; i++ {
+		m.searchResults = append(m.searchResults, track.Track{
+			Title:    fmt.Sprintf("Result %02d with a long title that needs truncation", i+1),
+			Artist:   "Artist Name",
+			Query:    fmt.Sprintf("https://music.youtube.com/watch?v=aaaaaaaaa%02d", i),
+			Duration: 180_000_000_000,
+		})
+	}
+	for _, width := range []int{60, 80, 100} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		m.searchCursor = 0
+		for step := 0; step < len(m.searchResults); step++ {
+			out := m.View()
+			lines := strings.Split(out, "\n")
+			if len(lines) != 24 {
+				t.Fatalf("width %d step %d rendered %d lines, want 24", width, step, len(lines))
+			}
+			for i, line := range lines {
+				if lw := lipgloss.Width(line); lw > width {
+					t.Fatalf("width %d step %d line %d too wide (%d): %q", width, step, i, lw, line)
+				}
+			}
+			// The highlighted row must contain the current cursor's title.
+			want := fmt.Sprintf("Result %02d", m.searchCursor+1)
+			if !strings.Contains(out, want) {
+				t.Fatalf("width %d cursor %d not visible in viewport", width, m.searchCursor)
+			}
+			if m.searchCursor < len(m.searchResults)-1 {
+				m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			}
+		}
+	}
+}
+
 func TestSettingsDashboardShowsAllOptions(t *testing.T) {
 	m := testModel(t)
 	m.tab = tabSettings
 	out := m.View()
-	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Retro video feel", "Repeat", "Shuffle", "Download folder", "Color"} {
+	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Repeat", "Shuffle", "Download folder", "Color"} {
 		if !strings.Contains(out, label) {
 			t.Errorf("settings view missing %q:\n%s", label, out)
 		}
