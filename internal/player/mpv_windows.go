@@ -547,9 +547,7 @@ func (c *Client) IsPaused() (bool, error) {
 // like "gpu" or "kitty" is tried once.
 func VideoOutputSequence(vo string) []string {
 	switch strings.ToLower(strings.TrimSpace(vo)) {
-	case "", "auto":
-		return []string{"tct", "gpu"}
-	case "window":
+	case "", "auto", "gpu", "window":
 		return []string{"gpu"}
 	default:
 		return []string{strings.TrimSpace(vo)}

@@ -10,8 +10,8 @@ func TestVideoOutputSequence(t *testing.T) {
 		in   string
 		want []string
 	}{
-		{"", []string{"tct", "gpu"}},
-		{"auto", []string{"tct", "gpu"}},
+		{"", []string{"gpu"}},
+		{"auto", []string{"gpu"}},
 		{"tct", []string{"tct"}},
 		{"gpu", []string{"gpu"}},
 		{"window", []string{"gpu"}},
