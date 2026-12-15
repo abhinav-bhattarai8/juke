@@ -93,7 +93,7 @@ In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to 
 - **Backgrounds:** animated ASCII patterns behind the Now player card — `stars` (twinkling field), `rain` (falling trails), `matrix` (binary rain), `aurora` (drifting waves), `plasma` (colored interference); `off` disables it.
 - **Visualizers:** `bars`, `blocks`, `wave`, `dots`, `spectrum`, `off`.
 - **Spinners:** `vinyl`, `dots`, `tape`, `off`.
-- **Video output:** `auto` (tct terminal then gpu window fallback), `tct`, `gpu`.
+- **Video output:** `auto` / `gpu` (visible mpv video window managed over IPC); `juke watch --vo=tct` is available as an optional CLI-only terminal renderer.
 
 ### Video playback (mpv window managed by the app)
 
@@ -186,7 +186,7 @@ juke download --dir "D:\Music\Juke" --format mp3 "some song"
 
 # Play the actual video in the terminal (YouTube/video sources)
 juke watch "some music video"
-juke watch --vo=gpu "some music video"      # normal mpv window instead of tct
+juke watch --vo=tct "some music video"      # optional true-color terminal output
 
 # Customization (also editable from the TUI Setup tab)
 juke config show
@@ -236,7 +236,7 @@ Only metadata and the durable `query` URL (or original search query, or local fi
 
 ## Logs and troubleshooting
 
-`mpv-debug.log` is created in the directory where you launch juke (mpv's stdout/stderr). Logs, log directories, compiled binaries and test artifacts are ignored by git (`*.log`, `mpv-debug.log`, `logs/`, `*.exe`, etc.), so they will not be committed.
+`mpv-debug.log` (audio mpv) and `mpv-video-debug.log` (managed video mpv) are created in the directory where you launch juke. Logs, log directories, compiled binaries and test artifacts are ignored by git (`*.log`, `mpv-debug.log`, `logs/`, `*.exe`, etc.), so they will not be committed.
 
 Read the last lines of the mpv log from PowerShell:
 
