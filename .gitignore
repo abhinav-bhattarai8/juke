@@ -18,6 +18,11 @@ go.work.sum
 .env
 *.local
 
+# Logs
+*.log
+mpv-debug.log
+logs/
+
 # IDE / OS files
 .vscode/
 .idea/
