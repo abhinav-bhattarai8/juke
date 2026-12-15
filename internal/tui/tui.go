@@ -1,9 +1,9 @@
 // Package tui implements juke's compact, high-contrast Bubble Tea interface.
 //
 // The TUI is a thin presentation layer over playback.Manager, resolver,
-// playlist, queue, history and player: every action persists through the same
-// local JSON stores and mpv named pipe used by the non-interactive CLI, so
-// both interfaces can be mixed freely.
+// playlist, queue, history, lyrics, download and player: every action persists
+// through the same local JSON stores and mpv named pipe used by the
+// non-interactive CLI, so both interfaces can be mixed freely.
 package tui
 
 import (
@@ -15,7 +15,10 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"juke/internal/config"
+	"juke/internal/download"
 	"juke/internal/history"
+	"juke/internal/lyrics"
 	"juke/internal/playback"
 	"juke/internal/player"
 	"juke/internal/playlist"
@@ -31,14 +34,56 @@ const (
 	tabQueue
 	tabLibrary
 	tabHistory
+	tabLyrics
+	tabSettings
 	tabCount
 )
 
-var tabNames = [tabCount]string{"Now", "Search", "Queue", "Library", "History"}
+var tabNames = [tabCount]string{"Now", "Search", "Queue", "Lib", "Hist", "Lyrics", "Setup"}
 
-// tickInterval controls how often mpv status/progress is refreshed. This is
-// what makes the progress-bar playhead move while audio plays.
-const tickInterval = time.Second
+// Animation tick interval drives the beat visualizer, spinner and VHS
+// tracking noise. mpv status/progress is polled every statusEveryTicks ticks.
+const (
+	tickInterval     = 180 * time.Millisecond
+	statusEveryTicks = 5
+)
+
+// Modal modes overlay the main body.
+const (
+	modalNone = iota
+	modalPickPlaylist
+	modalNewPlaylist
+	modalConfirmDelete
+	modalEditText
+)
+
+// Settings dashboard rows.
+const (
+	setTheme = iota
+	setVisualizer
+	setSpinner
+	setVideoFeel
+	setSource
+	setFormat
+	setRepeat
+	setShuffle
+	setDownloadDir
+	setColor
+	settingsCount
+)
+
+var settingLabels = [settingsCount]string{
+	"Theme",
+	"Visualizer",
+	"Spinner",
+	"Retro video feel",
+	"Default source",
+	"Download format",
+	"Repeat",
+	"Shuffle",
+	"Download folder",
+	"Color",
+}
 
 // --- Bubble Tea messages ---------------------------------------------------
 
@@ -63,32 +108,44 @@ type actionDoneMsg struct {
 	err    error
 }
 
-// collection is a virtual library row: either Liked or a user playlist.
+type lyricsDoneMsg struct {
+	key    string
+	result lyrics.Result
+	err    error
+}
+
+// collection is a virtual library row: Liked, a user playlist or Downloads.
 type collection struct {
-	name   string
-	tracks []track.Track
-	liked  bool
+	name      string
+	tracks    []track.Track
+	liked     bool
+	downloads bool
 }
 
 // Model is the Bubble Tea application state.
 type Model struct {
-	mgr *playback.Manager
+	mgr   *playback.Manager
+	cfg   config.Config
+	theme themeStyles
 
 	width, height int
 	tab           int
 
-	// Playback status mirrored from mpv on each tick.
+	// Animation and status.
 	state      player.State
 	nowPlaying *track.Track
 	position   time.Duration
 	duration   time.Duration
+	animFrame  int
+	tickCount  int
 	busy       bool
 	busyLabel  string
 	notice     string
 
-	// Search / YouTube Music suggestions.
+	// Search / multi-source suggestions.
 	searchInput        textinput.Model
 	searchInputFocused bool
+	searchSource       string
 	searching          bool
 	searchQuery        string
 	searchResults      []track.Track
@@ -98,7 +155,7 @@ type Model struct {
 	queueState  queue.State
 	queueCursor int
 
-	// Library (Liked + playlists) view.
+	// Library (Liked + playlists + Downloads) view.
 	liked                []playlist.LikedTrack
 	playlists            []playlist.Playlist
 	libraryCollections   []collection
@@ -110,6 +167,25 @@ type Model struct {
 	// History view.
 	historyEntries []history.Entry
 	historyCursor  int
+
+	// Lyrics view.
+	lyricsResult   *lyrics.Result
+	lyricsTrackKey string
+	lyricsLoading  bool
+	lyricsErr      string
+	lyricsScroll   int
+
+	// Settings dashboard.
+	settingsCursor int
+
+	// Modal overlay.
+	modal       int
+	modalInput  textinput.Model
+	modalCursor int
+	modalTrack  track.Track
+	modalTarget string
+	modalField  string
+	modalErr    string
 }
 
 // Run starts the interactive TUI. It blocks until the user quits.
@@ -121,24 +197,50 @@ func Run() error {
 }
 
 func newModel() *Model {
+	cfg := config.Load()
+
 	ti := textinput.New()
 	ti.Prompt = "› "
 	ti.Placeholder = "song, artist, album..."
 	ti.CharLimit = 200
 	ti.Width = 40
 
+	mi := textinput.New()
+	mi.Prompt = "› "
+	mi.CharLimit = 240
+	mi.Width = 34
+
+	source := resolver.NormalizeSource(cfg.DefaultSource)
+	if !resolver.ValidSource(source) {
+		source = "auto"
+	}
+
 	m := &Model{
 		mgr:                playback.New(),
+		cfg:                cfg,
+		theme:              newTheme(effectiveThemeName(cfg)),
 		searchInput:        ti,
+		modalInput:         mi,
 		searchInputFocused: false,
+		searchSource:       source,
 		state:              player.StateNotRunning,
 		queueState:         queue.DefaultState(),
 	}
+	m.mgr.Source = source
+	m.mgr.Repeat = cfg.Repeat
+	m.mgr.Shuffle = cfg.Shuffle
 	m.reloadAll()
 	return m
 }
 
-// Init kicks off the status/progress tick loop.
+func effectiveThemeName(cfg config.Config) string {
+	if !cfg.Color {
+		return "mono"
+	}
+	return cfg.Theme
+}
+
+// Init kicks off the animation/status tick loop.
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(fetchStatusCmd(m.mgr), tickCmd())
 }
@@ -174,12 +276,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			w = 70
 		}
 		m.searchInput.Width = w
+		mw := msg.Width - 44
+		if mw < 12 {
+			mw = 12
+		}
+		if mw > 40 {
+			mw = 40
+		}
+		m.modalInput.Width = mw
 		return m, nil
 
 	case tickMsg:
-		return m, tea.Batch(fetchStatusCmd(m.mgr), tickCmd())
+		m.tickCount++
+		// Advance animation only while playing so the spinner/visualizer
+		// visibly freeze on pause and stop when idle.
+		if m.state == player.StatePlaying {
+			m.animFrame++
+		}
+		cmds := []tea.Cmd{tickCmd()}
+		if m.tickCount%statusEveryTicks == 0 {
+			cmds = append(cmds, fetchStatusCmd(m.mgr))
+		}
+		return m, tea.Batch(cmds...)
 
 	case statusMsg:
+		wasActive := m.state == player.StatePlaying || m.state == player.StatePaused
+		nowIdle := msg.state == player.StateIdle
 		m.state = msg.state
 		if msg.state == player.StatePlaying || msg.state == player.StatePaused {
 			m.position = msg.position
@@ -191,6 +313,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.position = 0
 			m.duration = 0
+		}
+		// When a track finishes naturally mpv goes idle while NowPlaying stays
+		// populated. Auto-advance/loop according to the repeat/shuffle settings.
+		if wasActive && nowIdle && !m.busy && m.nowPlaying != nil {
+			if cmd := m.autoAdvanceCmd(); cmd != nil {
+				return m, cmd
+			}
 		}
 		return m, nil
 
@@ -206,11 +335,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.searchResults = msg.results
 		m.searchCursor = 0
 		if len(msg.results) > 0 {
-			// Move focus to the suggestions so arrow keys + Enter play quickly.
 			m.blurSearchInput()
-			m.setNotice(fmt.Sprintf("%d YouTube Music suggestions — select with ↑/↓, enter to play", len(msg.results)))
+			m.setNotice(fmt.Sprintf("%d suggestion(s) — ↑/↓ select, enter play", len(msg.results)))
 		} else {
-			m.setNotice("No YouTube Music suggestions found")
+			m.setNotice("No suggestions found")
+		}
+		return m, nil
+
+	case lyricsDoneMsg:
+		if msg.key == m.lyricsTrackKey {
+			m.lyricsLoading = false
+			if msg.err != nil {
+				m.lyricsErr = msg.err.Error()
+				m.lyricsResult = nil
+			} else {
+				res := msg.result
+				m.lyricsResult = &res
+				m.lyricsErr = ""
+			}
 		}
 		return m, nil
 
@@ -231,14 +373,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.reloadAll()
 		}
-		// Refresh mpv status immediately after any action (play/pause/seek/stop).
-		return m, fetchStatusCmd(m.mgr)
+		cmds := []tea.Cmd{fetchStatusCmd(m.mgr)}
+		if m.tab == tabLyrics {
+			if cmd := m.ensureLyrics(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 
 	// Non-key messages (e.g. cursor blink) belong to the focused text input.
+	if m.modal == modalNewPlaylist || m.modal == modalEditText {
+		var cmd tea.Cmd
+		m.modalInput, cmd = m.modalInput.Update(msg)
+		return m, cmd
+	}
 	if m.tab == tabSearch && m.searchInputFocused {
 		var cmd tea.Cmd
 		m.searchInput, cmd = m.searchInput.Update(msg)
@@ -253,6 +405,11 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	key := msg.String()
 
+	// Modal overlays capture keys first.
+	if m.modal != modalNone {
+		return m.handleModalKey(msg)
+	}
+
 	// While typing in the search box, only editing/navigation keys are special.
 	if m.tab == tabSearch && m.searchInputFocused {
 		switch key {
@@ -261,6 +418,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			return m, m.startSearch()
+		case "ctrl+s":
+			m.cycleSearchSource()
+			return m, nil
 		case "tab":
 			if len(m.searchResults) > 0 {
 				m.blurSearchInput()
@@ -284,24 +444,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// Quick-access number keys for tabs 1..7.
+	if len(key) == 1 && key[0] >= '1' && key[0] <= '0'+byte(tabCount) {
+		return m, m.switchTab(int(key[0] - '1'))
+	}
+
 	// Global quick-access keys.
 	switch key {
 	case "q":
 		return m, tea.Quit
-	case "1":
-		m.switchTab(tabNow)
-		return m, nil
-	case "2":
-		return m, m.focusSearchInput()
-	case "3":
-		m.switchTab(tabQueue)
-		return m, nil
-	case "4":
-		m.switchTab(tabLibrary)
-		return m, nil
-	case "5":
-		m.switchTab(tabHistory)
-		return m, nil
 	case "/":
 		return m, m.focusSearchInput()
 	case " ":
@@ -322,14 +473,41 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.prevCmd()
 	case "l":
 		return m, m.toggleLikeSelected()
+	case "P":
+		return m, m.openAddToPlaylistModal()
 	case "[":
 		return m, m.seekCmd(-5 * time.Second)
 	case "]":
 		return m, m.seekCmd(5 * time.Second)
+	case "t":
+		m.cycleTheme(1)
+		return m, nil
+	case "v":
+		m.cycleVisualizer(1)
+		return m, nil
+	case "m":
+		m.cycleRepeat(1)
+		return m, nil
+	case "z":
+		m.toggleShuffle()
+		return m, nil
 	case "r":
+		m.cfg = config.Load()
+		m.theme = newTheme(effectiveThemeName(m.cfg))
+		m.searchSource = resolver.NormalizeSource(m.cfg.DefaultSource)
+		m.mgr.Source = m.searchSource
+		m.mgr.Repeat = m.cfg.Repeat
+		m.mgr.Shuffle = m.cfg.Shuffle
 		m.reloadAll()
 		m.setNotice("Refreshed")
-		return m, fetchStatusCmd(m.mgr)
+		cmds := []tea.Cmd{fetchStatusCmd(m.mgr)}
+		if m.tab == tabLyrics {
+			m.resetLyrics()
+			if cmd := m.ensureLyrics(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
 	}
 
 	// View-specific navigation and actions.
@@ -338,12 +516,20 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "esc", "tab", "/":
 			return m, m.focusSearchInput()
+		case "S":
+			m.cycleSearchSource()
 		case "up", "k":
 			m.searchCursor--
 			m.clampListCursor(&m.searchCursor, len(m.searchResults))
 		case "down", "j":
 			m.searchCursor++
 			m.clampListCursor(&m.searchCursor, len(m.searchResults))
+		case "g":
+			m.searchCursor = 0
+		case "G":
+			if n := len(m.searchResults); n > 0 {
+				m.searchCursor = n - 1
+			}
 		case "enter":
 			return m, m.playSelectedSearch()
 		case "a":
@@ -390,6 +576,11 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setLibraryCursor(-1)
 		case "enter":
 			return m, m.playSelectedLibrary()
+		case "N":
+			m.modalTrack = track.Track{}
+			return m, m.openNewPlaylistModal()
+		case "x", "delete":
+			m.requestDeleteSelectedPlaylist()
 		}
 
 	case tabHistory:
@@ -411,8 +602,262 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "c":
 			m.clearHistory()
 		}
+
+	case tabLyrics:
+		switch key {
+		case "up", "k":
+			m.lyricsScroll--
+			if m.lyricsScroll < 0 {
+				m.lyricsScroll = 0
+			}
+		case "down", "j":
+			m.lyricsScroll++
+		case "g":
+			m.lyricsScroll = 0
+		}
+
+	case tabSettings:
+		switch key {
+		case "up", "k":
+			m.settingsCursor--
+			m.clampListCursor(&m.settingsCursor, settingsCount)
+		case "down", "j":
+			m.settingsCursor++
+			m.clampListCursor(&m.settingsCursor, settingsCount)
+		case "left", "h":
+			return m, m.cycleSetting(-1)
+		case "right", "enter", " ":
+			return m, m.cycleSetting(1)
+		}
 	}
 	return m, nil
+}
+
+// --- Modal handling --------------------------------------------------------
+
+func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	switch m.modal {
+	case modalNewPlaylist, modalEditText:
+		switch key {
+		case "esc":
+			m.closeModal()
+			return m, nil
+		case "enter":
+			if m.modal == modalNewPlaylist {
+				m.submitNewPlaylist()
+			} else {
+				m.submitEditModal()
+			}
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.modalInput, cmd = m.modalInput.Update(msg)
+		return m, cmd
+
+	case modalPickPlaylist:
+		switch key {
+		case "esc", "q":
+			m.closeModal()
+			return m, nil
+		case "up", "k":
+			m.modalCursor--
+			m.clampListCursor(&m.modalCursor, len(m.playlists)+2)
+			return m, nil
+		case "down", "j":
+			m.modalCursor++
+			m.clampListCursor(&m.modalCursor, len(m.playlists)+2)
+			return m, nil
+		case "enter":
+			return m, m.choosePlaylistOption()
+		}
+		return m, nil
+
+	case modalConfirmDelete:
+		switch key {
+		case "y", "Y", "enter":
+			name := m.modalTarget
+			m.closeModal()
+			if err := playlist.Delete(name); err != nil {
+				m.setNotice("Delete failed: " + err.Error())
+				return m, nil
+			}
+			m.reloadLibrary()
+			m.setNotice(fmt.Sprintf("Deleted playlist %q", name))
+		case "esc", "n", "N", "q":
+			m.closeModal()
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) closeModal() {
+	m.modal = modalNone
+	m.modalInput.Blur()
+	m.modalCursor = 0
+	m.modalErr = ""
+	m.modalTrack = track.Track{}
+	m.modalTarget = ""
+	m.modalField = ""
+}
+
+func (m *Model) openAddToPlaylistModal() tea.Cmd {
+	trk, ok := m.likeTarget()
+	if !ok {
+		m.setNotice("Nothing to add — play or select a track first")
+		return nil
+	}
+	m.modal = modalPickPlaylist
+	m.modalTrack = trk
+	m.modalCursor = 0
+	m.modalErr = ""
+	return nil
+}
+
+func (m *Model) openNewPlaylistModal() tea.Cmd {
+	m.modal = modalNewPlaylist
+	m.modalInput.SetValue("")
+	m.modalInput.Placeholder = "playlist name"
+	m.modalErr = ""
+	return m.modalInput.Focus()
+}
+
+func (m *Model) choosePlaylistOption() tea.Cmd {
+	n := len(m.playlists)
+	switch {
+	case m.modalCursor == 0:
+		added, err := playlist.Like(m.modalTrack)
+		if err != nil {
+			m.modalErr = err.Error()
+			return nil
+		}
+		name := m.modalTrack.DisplayName()
+		m.closeModal()
+		m.reloadLibrary()
+		if added {
+			m.setNotice("♥ Liked: " + name)
+		} else {
+			m.setNotice("Already liked: " + name)
+		}
+		return nil
+
+	case m.modalCursor >= 1 && m.modalCursor <= n:
+		pl := m.playlists[m.modalCursor-1]
+		name := m.modalTrack.DisplayName()
+		added, err := playlist.AddTrack(pl.Name, m.modalTrack)
+		if err != nil {
+			m.modalErr = err.Error()
+			return nil
+		}
+		plName := pl.Name
+		m.closeModal()
+		m.reloadLibrary()
+		if added {
+			m.setNotice(fmt.Sprintf("Added to %q: %s", plName, name))
+		} else {
+			m.setNotice(fmt.Sprintf("Already in %q: %s", plName, name))
+		}
+		return nil
+
+	default: // "+ New playlist…"
+		return m.openNewPlaylistModal()
+	}
+}
+
+func (m *Model) submitNewPlaylist() {
+	name := strings.TrimSpace(m.modalInput.Value())
+	if name == "" {
+		m.modalErr = "Playlist name cannot be empty"
+		return
+	}
+	if err := playlist.Create(name); err != nil {
+		m.modalErr = err.Error()
+		return
+	}
+	addedTrack := false
+	hasTrack := strings.TrimSpace(m.modalTrack.Query) != "" || m.modalTrack.Title != ""
+	if hasTrack {
+		added, err := playlist.AddTrack(name, m.modalTrack)
+		if err != nil {
+			m.closeModal()
+			m.reloadLibrary()
+			m.setNotice(fmt.Sprintf("Created %q, but adding track failed: %v", name, err))
+			return
+		}
+		addedTrack = added
+	}
+	m.closeModal()
+	m.reloadLibrary()
+	if m.tab == tabLibrary {
+		for i := range m.libraryCollections {
+			if strings.EqualFold(m.libraryCollections[i].name, name) {
+				m.libraryCollectionIdx = i
+				m.libraryTrackCursor = 0
+				m.syncLibraryTracks()
+				break
+			}
+		}
+	}
+	if addedTrack {
+		m.setNotice(fmt.Sprintf("Created playlist %q and added track", name))
+	} else {
+		m.setNotice(fmt.Sprintf("Created playlist %q", name))
+	}
+}
+
+func (m *Model) requestDeleteSelectedPlaylist() {
+	if m.tab != tabLibrary || m.libraryPane != 0 {
+		return
+	}
+	m.clampListCursor(&m.libraryCollectionIdx, len(m.libraryCollections))
+	if len(m.libraryCollections) == 0 {
+		return
+	}
+	col := m.libraryCollections[m.libraryCollectionIdx]
+	if col.liked || col.downloads {
+		m.setNotice(fmt.Sprintf("%q is built-in and cannot be deleted", col.name))
+		return
+	}
+	m.modal = modalConfirmDelete
+	m.modalTarget = col.name
+	m.modalErr = ""
+}
+
+func (m *Model) openEditDownloadDirModal() tea.Cmd {
+	m.modal = modalEditText
+	m.modalField = "download_dir"
+	m.modalInput.SetValue(m.cfg.DownloadDir)
+	m.modalInput.Placeholder = "folder path"
+	m.modalErr = ""
+	return m.modalInput.Focus()
+}
+
+func (m *Model) submitEditModal() {
+	value := strings.TrimSpace(m.modalInput.Value())
+	switch m.modalField {
+	case "download_dir":
+		if value == "" {
+			m.modalErr = "Folder cannot be empty"
+			return
+		}
+		cfg := m.cfg
+		if err := config.Set(&cfg, "download_dir", value); err != nil {
+			m.modalErr = err.Error()
+			return
+		}
+		if err := config.Save(cfg); err != nil {
+			m.modalErr = "Save failed: " + err.Error()
+			return
+		}
+		m.cfg = config.Load()
+		m.closeModal()
+		m.reloadLibrary()
+		m.setNotice("Download folder: " + m.cfg.DownloadDir)
+	default:
+		m.closeModal()
+	}
 }
 
 // --- Focus / tabs ----------------------------------------------------------
@@ -428,7 +873,10 @@ func (m *Model) blurSearchInput() {
 	m.searchInput.Blur()
 }
 
-func (m *Model) switchTab(tab int) {
+func (m *Model) switchTab(tab int) tea.Cmd {
+	if tab < 0 || tab >= tabCount {
+		return nil
+	}
 	if tab != tabSearch {
 		m.blurSearchInput()
 	}
@@ -437,6 +885,10 @@ func (m *Model) switchTab(tab int) {
 		m.libraryPane = 0
 	}
 	m.reloadAll()
+	if tab == tabLyrics {
+		return m.ensureLyrics()
+	}
+	return nil
 }
 
 func (m *Model) setNotice(s string) {
@@ -465,6 +917,22 @@ func (m *Model) reloadQueue() {
 		m.nowPlaying = nil
 	}
 	m.clampListCursor(&m.queueCursor, len(m.queueState.Items))
+
+	newKey := ""
+	if m.nowPlaying != nil {
+		newKey = m.nowPlaying.Identity()
+	}
+	if newKey != m.lyricsTrackKey {
+		m.resetLyrics()
+	}
+}
+
+func (m *Model) resetLyrics() {
+	m.lyricsResult = nil
+	m.lyricsErr = ""
+	m.lyricsLoading = false
+	m.lyricsTrackKey = ""
+	m.lyricsScroll = 0
 }
 
 func (m *Model) reloadLibrary() {
@@ -481,7 +949,7 @@ func (m *Model) reloadLibrary() {
 		m.playlists = lists
 	}
 
-	cols := make([]collection, 0, 1+len(m.playlists))
+	cols := make([]collection, 0, 2+len(m.playlists))
 	likedTracks := make([]track.Track, 0, len(m.liked))
 	for _, item := range m.liked {
 		likedTracks = append(likedTracks, item.Track)
@@ -491,8 +959,11 @@ func (m *Model) reloadLibrary() {
 		cols = append(cols, collection{
 			name:   pl.Name,
 			tracks: append([]track.Track(nil), pl.Tracks...),
-			liked:  false,
 		})
+	}
+	// Downloaded audio files form a playable local collection.
+	if downloaded, err := download.List(m.cfg.DownloadDir); err == nil && len(downloaded) > 0 {
+		cols = append(cols, collection{name: "Downloads", tracks: downloaded, downloads: true})
 	}
 	m.libraryCollections = cols
 	m.syncLibraryTracks()
@@ -535,6 +1006,30 @@ func (m *Model) clampListCursor(cursor *int, n int) {
 
 // --- Search actions --------------------------------------------------------
 
+func cycleChoice(current string, choices []string, delta int) string {
+	idx := 0
+	for i, c := range choices {
+		if c == current {
+			idx = i
+			break
+		}
+	}
+	n := len(choices)
+	if n == 0 {
+		return current
+	}
+	idx = (idx + delta) % n
+	if idx < 0 {
+		idx += n
+	}
+	return choices[idx]
+}
+
+func (m *Model) cycleSearchSource() {
+	m.searchSource = cycleChoice(m.searchSource, resolver.SourceChoices, 1)
+	m.setNotice("Search source: " + resolver.SourceLabel(m.searchSource))
+}
+
 func (m *Model) startSearch() tea.Cmd {
 	if m.searching {
 		return nil
@@ -547,11 +1042,12 @@ func (m *Model) startSearch() tea.Cmd {
 	m.searching = true
 	m.searchResults = nil
 	m.searchCursor = 0
-	m.setNotice(fmt.Sprintf("Searching YouTube Music for %q…", q))
+	source := m.searchSource
+	m.setNotice(fmt.Sprintf("Searching %s for %q…", resolver.SourceLabel(source), q))
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		results, err := resolver.SearchMusic(ctx, q, 10)
+		results, err := resolver.SearchWithSource(ctx, q, source, 10)
 		return searchDoneMsg{query: q, results: results, err: err}
 	}
 }
@@ -686,10 +1182,20 @@ func (m *Model) playSelectedLibrary() tea.Cmd {
 		m.clampListCursor(&m.libraryTrackCursor, len(m.libraryTracks))
 		start = m.libraryTrackCursor
 	}
-	name := col.name
 	mgr := m.mgr
+	name := col.name
+	liked := col.liked
+	downloads := col.downloads
+	tracks := append([]track.Track(nil), col.tracks...)
 	return m.startPlay("Resolving stream", func(ctx context.Context) (track.Track, error) {
-		return mgr.PlayList(ctx, name, start)
+		switch {
+		case liked:
+			return mgr.PlayList(ctx, playlist.LikedName, start)
+		case downloads:
+			return mgr.PlayTracks(ctx, tracks, start)
+		default:
+			return mgr.PlayList(ctx, name, start)
+		}
 	})
 }
 
@@ -720,10 +1226,39 @@ func (m *Model) clearHistory() {
 	m.setNotice("History cleared")
 }
 
+// --- Lyrics ----------------------------------------------------------------
+
+// ensureLyrics fetches lyrics once for the current track. Repeated tab switches
+// reuse the in-memory result; LRCLIB results are also cached on disk.
+func (m *Model) ensureLyrics() tea.Cmd {
+	if m.nowPlaying == nil {
+		return nil
+	}
+	key := m.nowPlaying.Identity()
+	if key == "" {
+		key = strings.ToLower(strings.TrimSpace(m.nowPlaying.Query))
+	}
+	if m.lyricsTrackKey == key && (m.lyricsResult != nil || m.lyricsErr != "" || m.lyricsLoading) {
+		return nil
+	}
+	m.lyricsTrackKey = key
+	m.lyricsResult = nil
+	m.lyricsErr = ""
+	m.lyricsLoading = true
+	m.lyricsScroll = 0
+	trk := *m.nowPlaying
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+		defer cancel()
+		res, err := lyrics.Fetch(ctx, trk)
+		return lyricsDoneMsg{key: key, result: res, err: err}
+	}
+}
+
 // --- Like ------------------------------------------------------------------
 
-// likeTarget picks the most relevant track for the `l` hotkey: the selected
-// item in list views, or the currently playing track otherwise.
+// likeTarget picks the most relevant track for the `l`, `P` shortcuts: the
+// selected item in list views, or the currently playing track otherwise.
 func (m *Model) likeTarget() (track.Track, bool) {
 	switch m.tab {
 	case tabSearch:
@@ -773,6 +1308,133 @@ func (m *Model) toggleLikeSelected() tea.Cmd {
 	return nil
 }
 
+// --- Settings dashboard ----------------------------------------------------
+
+func (m *Model) settingValue(row int) string {
+	switch row {
+	case setTheme:
+		return m.cfg.Theme
+	case setVisualizer:
+		return m.cfg.Visualizer
+	case setSpinner:
+		return m.cfg.Spinner
+	case setVideoFeel:
+		return m.cfg.VideoFeel
+	case setSource:
+		return m.cfg.DefaultSource
+	case setFormat:
+		return m.cfg.DownloadFormat
+	case setRepeat:
+		return m.cfg.Repeat
+	case setShuffle:
+		if m.cfg.Shuffle {
+			return "on"
+		}
+		return "off"
+	case setDownloadDir:
+		return m.cfg.DownloadDir
+	case setColor:
+		if m.cfg.Color {
+			return "on"
+		}
+		return "off"
+	}
+	return ""
+}
+
+func (m *Model) persistConfig() bool {
+	if err := config.Save(m.cfg); err != nil {
+		m.setNotice("Config save failed: " + err.Error())
+		return false
+	}
+	return true
+}
+
+func (m *Model) cycleTheme(delta int) {
+	m.cfg.Theme = cycleChoice(m.cfg.Theme, config.ThemeChoices, delta)
+	m.theme = newTheme(effectiveThemeName(m.cfg))
+	if m.persistConfig() {
+		m.setNotice("Theme: " + m.cfg.Theme)
+	}
+}
+
+func (m *Model) cycleVisualizer(delta int) {
+	m.cfg.Visualizer = cycleChoice(m.cfg.Visualizer, config.VisualizerChoices, delta)
+	if m.persistConfig() {
+		m.setNotice("Visualizer: " + m.cfg.Visualizer)
+	}
+}
+
+func (m *Model) cycleRepeat(delta int) {
+	m.cfg.Repeat = cycleChoice(m.cfg.Repeat, config.RepeatChoices, delta)
+	m.mgr.Repeat = m.cfg.Repeat
+	if m.persistConfig() {
+		m.setNotice("Repeat: " + m.cfg.Repeat)
+	}
+}
+
+func (m *Model) toggleShuffle() {
+	m.cfg.Shuffle = !m.cfg.Shuffle
+	m.mgr.Shuffle = m.cfg.Shuffle
+	if m.persistConfig() {
+		if m.cfg.Shuffle {
+			m.setNotice("Shuffle: on")
+		} else {
+			m.setNotice("Shuffle: off")
+		}
+	}
+}
+
+func (m *Model) cycleSetting(delta int) tea.Cmd {
+	switch m.settingsCursor {
+	case setTheme:
+		m.cycleTheme(delta)
+	case setVisualizer:
+		m.cycleVisualizer(delta)
+	case setSpinner:
+		m.cfg.Spinner = cycleChoice(m.cfg.Spinner, config.SpinnerChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("Spinner: " + m.cfg.Spinner)
+		}
+	case setVideoFeel:
+		m.cfg.VideoFeel = cycleChoice(m.cfg.VideoFeel, config.VideoFeelChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("Retro video feel: " + m.cfg.VideoFeel)
+		}
+	case setSource:
+		m.cfg.DefaultSource = cycleChoice(m.cfg.DefaultSource, config.SourceChoices, delta)
+		m.searchSource = m.cfg.DefaultSource
+		m.mgr.Source = m.cfg.DefaultSource
+		if m.persistConfig() {
+			m.setNotice("Default source: " + resolver.SourceLabel(m.cfg.DefaultSource))
+		}
+	case setFormat:
+		m.cfg.DownloadFormat = cycleChoice(m.cfg.DownloadFormat, config.FormatChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("Download format: " + m.cfg.DownloadFormat)
+		}
+	case setRepeat:
+		m.cycleRepeat(delta)
+	case setShuffle:
+		m.toggleShuffle()
+	case setDownloadDir:
+		if delta > 0 {
+			return m.openEditDownloadDirModal()
+		}
+	case setColor:
+		m.cfg.Color = !m.cfg.Color
+		m.theme = newTheme(effectiveThemeName(m.cfg))
+		if m.persistConfig() {
+			if m.cfg.Color {
+				m.setNotice("Color: on")
+			} else {
+				m.setNotice("Color: off (monochrome)")
+			}
+		}
+	}
+	return nil
+}
+
 // --- Playback command helpers ---------------------------------------------
 
 // startPlay runs a playback action asynchronously so the UI stays responsive
@@ -799,6 +1461,48 @@ func (m *Model) startPlay(label string, fn func(context.Context) (track.Track, e
 			track:  trk,
 		}
 	}
+}
+
+// autoAdvanceCmd picks the next action when the current track finishes:
+// repeat-one replays it, repeat-all wraps the queue, shuffle picks a random
+// queue item, and otherwise playback advances to the next queued track.
+func (m *Model) autoAdvanceCmd() tea.Cmd {
+	qst := m.queueState
+	mgr := m.mgr
+
+	switch m.cfg.Repeat {
+	case "one":
+		if qst.Index >= 0 && qst.Index < len(qst.Items) {
+			idx := qst.Index
+			return m.startPlay("Repeat", func(ctx context.Context) (track.Track, error) {
+				return mgr.PlayQueueItem(ctx, idx)
+			})
+		}
+		if m.nowPlaying != nil {
+			trk := *m.nowPlaying
+			return m.startPlay("Repeat", func(ctx context.Context) (track.Track, error) {
+				return mgr.PlayTrack(ctx, trk)
+			})
+		}
+		return nil
+	}
+
+	if len(qst.Items) > 0 {
+		hasNext := qst.Index >= 0 && qst.Index+1 < len(qst.Items)
+		if hasNext || m.cfg.Repeat == "all" || (m.cfg.Shuffle && len(qst.Items) > 1) {
+			return m.startPlay("Auto-next", func(ctx context.Context) (track.Track, error) {
+				return mgr.PlayNext(ctx)
+			})
+		}
+	}
+
+	if (m.cfg.Repeat == "all" || m.cfg.Repeat == "one") && m.nowPlaying != nil {
+		trk := *m.nowPlaying
+		return m.startPlay("Repeat", func(ctx context.Context) (track.Track, error) {
+			return mgr.PlayTrack(ctx, trk)
+		})
+	}
+	return nil
 }
 
 func (m *Model) nextCmd() tea.Cmd {
