@@ -18,12 +18,15 @@ const FileName = "config.json"
 
 // Options accepted by the config command and TUI.
 var (
-	ThemeChoices      = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "mono"}
-	VisualizerChoices = []string{"bars", "blocks", "wave", "dots", "spectrum", "off"}
-	SpinnerChoices    = []string{"vinyl", "dots", "tape", "off"}
-	SourceChoices     = []string{"auto", "youtube-music", "youtube", "soundcloud"}
-	FormatChoices     = []string{"best", "mp3", "m4a", "opus", "flac"}
-	RepeatChoices     = []string{"off", "all", "one"}
+	ThemeChoices       = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "mono"}
+	VisualizerChoices  = []string{"bars", "blocks", "wave", "dots", "spectrum", "off"}
+	SpinnerChoices     = []string{"vinyl", "dots", "tape", "off"}
+	VideoOutputChoices = []string{"auto", "tct", "gpu"}
+	UiStyleChoices     = []string{"classic", "glass"}
+	BackgroundChoices  = []string{"off", "stars", "rain", "matrix", "aurora", "plasma"}
+	SourceChoices      = []string{"auto", "youtube-music", "youtube", "soundcloud"}
+	FormatChoices      = []string{"best", "mp3", "m4a", "opus", "flac"}
+	RepeatChoices      = []string{"off", "all", "one"}
 )
 
 // Config holds all user-tunable settings.
@@ -31,6 +34,10 @@ type Config struct {
 	Theme          string `json:"theme"`
 	Visualizer     string `json:"visualizer"`
 	Spinner        string `json:"spinner"`
+	VideoOutput    string `json:"video_output"`
+	UiStyle        string `json:"ui_style"`
+	Background     string `json:"background"`
+	Accent         string `json:"accent"`
 	DownloadDir    string `json:"download_dir"`
 	DownloadFormat string `json:"download_format"`
 	DefaultSource  string `json:"default_source"`
@@ -45,6 +52,10 @@ func Defaults() Config {
 		Theme:          "neon",
 		Visualizer:     "bars",
 		Spinner:        "vinyl",
+		VideoOutput:    "auto",
+		UiStyle:        "classic",
+		Background:     "off",
+		Accent:         "",
 		DownloadDir:    DefaultDownloadDir(),
 		DownloadFormat: "best",
 		DefaultSource:  "auto",
@@ -84,6 +95,7 @@ func Normalize(cfg Config) Config {
 	cfg.Theme = normalizeChoice(cfg.Theme, ThemeChoices, "neon")
 	cfg.Visualizer = normalizeChoice(cfg.Visualizer, VisualizerChoices, "bars")
 	cfg.Spinner = normalizeChoice(cfg.Spinner, SpinnerChoices, "vinyl")
+	cfg.VideoOutput = normalizeChoice(cfg.VideoOutput, VideoOutputChoices, "auto")
 	cfg.DownloadFormat = normalizeChoice(cfg.DownloadFormat, FormatChoices, "best")
 	cfg.DefaultSource = normalizeChoice(cfg.DefaultSource, SourceChoices, "auto")
 	cfg.Repeat = normalizeChoice(cfg.Repeat, RepeatChoices, "off")
@@ -106,7 +118,7 @@ func normalizeChoice(value string, allowed []string, fallback string) string {
 
 // Keys returns the supported config keys in display order.
 func Keys() []string {
-	return []string{"theme", "visualizer", "spinner", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
+	return []string{"theme", "visualizer", "spinner", "video_output", "ui_style", "background", "accent", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
 }
 
 // Value returns the printable value for key.
@@ -118,6 +130,17 @@ func Value(cfg Config, key string) (string, error) {
 		return cfg.Visualizer, nil
 	case "spinner":
 		return cfg.Spinner, nil
+	case "video_output":
+		return cfg.VideoOutput, nil
+	case "ui_style":
+		return cfg.UiStyle, nil
+	case "background":
+		return cfg.Background, nil
+	case "accent":
+		if cfg.Accent == "" {
+			return "theme default", nil
+		}
+		return cfg.Accent, nil
 	case "download_dir":
 		return cfg.DownloadDir, nil
 	case "download_format":
@@ -157,6 +180,33 @@ func Set(cfg *Config, key, value string) error {
 			return fmt.Errorf("invalid spinner %q (valid: %s)", value, strings.Join(SpinnerChoices, ", "))
 		}
 		cfg.Spinner = choice
+	case "video_output":
+		choice := normalizeChoice(v, VideoOutputChoices, "")
+		if choice == "" {
+			return fmt.Errorf("invalid video_output %q (valid: %s)", value, strings.Join(VideoOutputChoices, ", "))
+		}
+		cfg.VideoOutput = choice
+	case "ui_style":
+		choice := normalizeChoice(v, UiStyleChoices, "")
+		if choice == "" {
+			return fmt.Errorf("invalid ui_style %q (valid: %s)", value, strings.Join(UiStyleChoices, ", "))
+		}
+		cfg.UiStyle = choice
+	case "background":
+		choice := normalizeChoice(v, BackgroundChoices, "")
+		if choice == "" {
+			return fmt.Errorf("invalid background %q (valid: %s)", value, strings.Join(BackgroundChoices, ", "))
+		}
+		cfg.Background = choice
+	case "accent":
+		norm := normalizeAccent(v)
+		if strings.TrimSpace(v) != "" && norm == "" {
+			lower := strings.ToLower(strings.TrimSpace(v))
+			if lower != "default" && lower != "none" && lower != "theme" {
+				return fmt.Errorf("invalid accent color %q (use #RRGGBB or 'default')", value)
+			}
+		}
+		cfg.Accent = norm
 	case "download_dir":
 		if v == "" {
 			return fmt.Errorf("download_dir cannot be empty")
@@ -196,6 +246,31 @@ func Set(cfg *Config, key, value string) error {
 		return fmt.Errorf("unknown config key %q (valid: %s)", key, strings.Join(Keys(), ", "))
 	}
 	return nil
+}
+
+// normalizeAccent validates an optional #RGB/#RRGGBB accent color. Empty,
+// "default", "none" and "theme" all mean "use the theme's own accent".
+func normalizeAccent(v string) string {
+	s := strings.ToLower(strings.TrimSpace(v))
+	if s == "" || s == "default" || s == "none" || s == "theme" {
+		return ""
+	}
+	if !strings.HasPrefix(s, "#") {
+		return ""
+	}
+	hex := s[1:]
+	if len(hex) == 3 {
+		hex = string([]byte{hex[0], hex[0], hex[1], hex[1], hex[2], hex[2]})
+	}
+	if len(hex) != 6 {
+		return ""
+	}
+	for _, r := range hex {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return ""
+		}
+	}
+	return "#" + strings.ToUpper(hex)
 }
 
 func parseBool(s string) (bool, error) {

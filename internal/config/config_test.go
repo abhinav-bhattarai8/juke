@@ -31,6 +31,24 @@ func TestNormalizeAndSet(t *testing.T) {
 	if err := Set(&cfg, "download_format", "mp3"); err != nil || cfg.DownloadFormat != "mp3" {
 		t.Fatalf("Set download_format = %v", err)
 	}
+	if err := Set(&cfg, "video_output", "gpu"); err != nil || cfg.VideoOutput != "gpu" {
+		t.Fatalf("Set video_output = %v, cfg.VideoOutput = %q", err, cfg.VideoOutput)
+	}
+	if err := Set(&cfg, "ui_style", "glass"); err != nil || cfg.UiStyle != "glass" {
+		t.Fatalf("Set ui_style = %v, cfg.UiStyle = %q", err, cfg.UiStyle)
+	}
+	if err := Set(&cfg, "background", "aurora"); err != nil || cfg.Background != "aurora" {
+		t.Fatalf("Set background = %v, cfg.Background = %q", err, cfg.Background)
+	}
+	if err := Set(&cfg, "accent", "#ff00aa"); err != nil || cfg.Accent != "#FF00AA" {
+		t.Fatalf("Set accent = %v, cfg.Accent = %q", err, cfg.Accent)
+	}
+	if err := Set(&cfg, "accent", "default"); err != nil || cfg.Accent != "" {
+		t.Fatalf("clear accent = %v, cfg.Accent = %q", err, cfg.Accent)
+	}
+	if err := Set(&cfg, "accent", "red"); err == nil {
+		t.Fatal("expected error for invalid accent")
+	}
 	if err := Set(&cfg, "repeat", "all"); err != nil || cfg.Repeat != "all" {
 		t.Fatalf("Set repeat = %v, cfg.Repeat = %q", err, cfg.Repeat)
 	}
