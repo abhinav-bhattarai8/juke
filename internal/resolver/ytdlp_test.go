@@ -96,6 +96,78 @@ func TestMusicWatchURL(t *testing.T) {
 	}
 }
 
+func TestSourceNormalizationAndValidation(t *testing.T) {
+	cases := map[string]string{
+		"":              "auto",
+		"auto":          "auto",
+		"ytm":           "youtube-music",
+		"music":         "youtube-music",
+		"YouTube-Music": "youtube-music",
+		"yt":            "youtube",
+		"sc":            "soundcloud",
+	}
+	for in, want := range cases {
+		if got := NormalizeSource(in); got != want {
+			t.Errorf("NormalizeSource(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, valid := range SourceChoices {
+		if !ValidSource(valid) {
+			t.Errorf("ValidSource(%q) = false", valid)
+		}
+	}
+	if ValidSource("spotify") {
+		t.Error("spotify should not be a valid source")
+	}
+}
+
+func TestEntryToTrackModes(t *testing.T) {
+	ytEntry := searchEntry{
+		ID:       "dQw4w9WgXcQ",
+		Title:    "Song",
+		Uploader: "Artist - Topic",
+		Duration: 200,
+	}
+	trk, ok := entryToTrack(ytEntry, modeYouTube)
+	if !ok {
+		t.Fatal("expected YouTube entry to convert")
+	}
+	if trk.Query != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || trk.Artist != "Artist" {
+		t.Fatalf("unexpected YouTube track: %+v", trk)
+	}
+	if !trk.Video {
+		t.Fatalf("YouTube track should be flagged as video: %+v", trk)
+	}
+
+	trk, ok = entryToTrack(ytEntry, modeYouTubeMusic)
+	if !ok || trk.Query != "https://music.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("unexpected YouTube Music track: %+v, ok=%v", trk, ok)
+	}
+	if !trk.Video {
+		t.Fatalf("YouTube Music track should be flagged as video: %+v", trk)
+	}
+
+	scEntry := searchEntry{
+		Title:        "Cloud Song",
+		Uploader:     "Cloud Artist",
+		PermalinkURL: "https://soundcloud.com/artist/cloud-song",
+		Duration:     120,
+	}
+	trk, ok = entryToTrack(scEntry, modeSoundCloud)
+	if !ok {
+		t.Fatal("expected SoundCloud entry to convert")
+	}
+	if trk.Query != "https://soundcloud.com/artist/cloud-song" || trk.Artist != "Cloud Artist" {
+		t.Fatalf("unexpected SoundCloud track: %+v", trk)
+	}
+	if trk.Video {
+		t.Fatalf("SoundCloud audio track should not be flagged as video: %+v", trk)
+	}
+	if _, ok := entryToTrack(searchEntry{URL: "https://soundcloud.com/search?q=x", Title: "x"}, modeSoundCloud); ok {
+		t.Fatal("search page entry should be skipped")
+	}
+}
+
 func TestLooksLikeVideoID(t *testing.T) {
 	if !looksLikeVideoID("dQw4w9WgXcQ") {
 		t.Fatal("expected valid video id")

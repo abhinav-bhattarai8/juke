@@ -140,14 +140,27 @@ func extractStream(entry ytdlpEntry) (string, map[string]string) {
 }
 
 func ResolveWithClient(ctx context.Context, query string, playerClient string) (track.Track, error) {
+	return ResolveWithClientSource(ctx, query, playerClient, "auto")
+}
+
+// ResolveWithClientSource resolves a stream URL for query/URL using one
+// yt-dlp client profile. For plain search queries the source controls which
+// yt-dlp search backend is used (SoundCloud uses scsearch1; the YouTube-family
+// sources keep the original ytsearch1 behavior for playback reliability).
+func ResolveWithClientSource(ctx context.Context, query string, playerClient string, source string) (track.Track, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return track.Track{}, errors.New("search query cannot be empty")
 	}
 
 	searchTarget := q
-	if !strings.HasPrefix(strings.ToLower(q), "http://") && !strings.HasPrefix(strings.ToLower(q), "https://") {
-		searchTarget = "ytsearch1:" + q
+	if !looksLikeURL(q) {
+		switch NormalizeSource(source) {
+		case "soundcloud":
+			searchTarget = "scsearch1:" + q
+		default:
+			searchTarget = "ytsearch1:" + q
+		}
 	}
 
 	args := []string{
@@ -228,7 +241,7 @@ func ResolveWithClient(ctx context.Context, query string, playerClient string) (
 	if !looksLikeURL(q) {
 		if wu := strings.TrimSpace(entry.WebpageURL); wu != "" {
 			durableQuery = wu
-		} else if id := strings.TrimSpace(entry.ID); id != "" {
+		} else if id := strings.TrimSpace(entry.ID); looksLikeVideoID(id) {
 			durableQuery = "https://www.youtube.com/watch?v=" + id
 		}
 	}
@@ -237,10 +250,46 @@ func ResolveWithClient(ctx context.Context, query string, playerClient string) (
 		Title:       title,
 		Artist:      artist,
 		Query:       durableQuery,
-		StreamURL:   streamURL,
 		Duration:    time.Duration(duration * float64(time.Second)),
+		Video:       hasVideo(entry) || isVideoURL(durableQuery) || isVideoURL(q),
+		StreamURL:   streamURL,
 		HTTPHeaders: streamHeaders,
 	}, nil
+}
+
+// hasVideo reports whether any yt-dlp format for the entry carries video.
+func hasVideo(entry ytdlpEntry) bool {
+	if vc := strings.ToLower(strings.TrimSpace(entry.VCodec)); vc != "" && vc != "none" {
+		return true
+	}
+	for _, f := range entry.Formats {
+		vc := strings.ToLower(strings.TrimSpace(f.VCodec))
+		if vc != "" && vc != "none" {
+			return true
+		}
+	}
+	for _, dl := range entry.RequestedDownloads {
+		vc := strings.ToLower(strings.TrimSpace(dl.VCodec))
+		if vc != "" && vc != "none" {
+			return true
+		}
+	}
+	return false
+}
+
+// isVideoURL recognizes common video pages/sources.
+func isVideoURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "youtube.com/watch") ||
+		strings.Contains(lower, "youtu.be/") ||
+		strings.Contains(lower, "music.youtube.com/watch") ||
+		strings.Contains(lower, "vimeo.com/") ||
+		strings.Contains(lower, "dailymotion.com/video") ||
+		strings.Contains(lower, "twitch.tv/videos") ||
+		strings.Contains(lower, "/video/")
 }
 
 func ResolveSearch(ctx context.Context, query string) (track.Track, error) {
@@ -252,27 +301,86 @@ func looksLikeURL(s string) bool {
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
-// searchEntry is the subset of yt-dlp's flat-playlist JSON used for YouTube
-// Music search suggestions. Both playlist-style and single-entry responses are
-// tolerated.
-type searchEntry struct {
-	ID         string        `json:"id"`
-	Title      string        `json:"title"`
-	Uploader   string        `json:"uploader"`
-	Channel    string        `json:"channel"`
-	Artist     string        `json:"artist"`
-	URL        string        `json:"url"`
-	WebpageURL string        `json:"webpage_url"`
-	Duration   float64       `json:"duration"`
-	Entries    []searchEntry `json:"entries"`
+// SourceChoices lists the supported search/discovery sources.
+var SourceChoices = []string{"auto", "youtube-music", "youtube", "soundcloud"}
+
+// NormalizeSource canonicalizes aliases ("ytm", "sc", etc.) to a source name.
+func NormalizeSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "", "auto":
+		return "auto"
+	case "youtube-music", "ytm", "music", "ytmusic":
+		return "youtube-music"
+	case "youtube", "yt":
+		return "youtube"
+	case "soundcloud", "sc":
+		return "soundcloud"
+	default:
+		return strings.ToLower(strings.TrimSpace(source))
+	}
 }
 
+// ValidSource reports whether source is one of SourceChoices.
+func ValidSource(source string) bool {
+	s := NormalizeSource(source)
+	for _, c := range SourceChoices {
+		if s == c {
+			return true
+		}
+	}
+	return false
+}
+
+// SourceLabel returns a human-readable label for a source.
+func SourceLabel(source string) string {
+	switch NormalizeSource(source) {
+	case "auto":
+		return "Auto (YT Music → YouTube → SoundCloud)"
+	case "youtube-music":
+		return "YouTube Music"
+	case "youtube":
+		return "YouTube"
+	case "soundcloud":
+		return "SoundCloud"
+	default:
+		return source
+	}
+}
+
+// searchEntry is the subset of yt-dlp's flat-playlist JSON used for search
+// suggestions and public playlist imports. Both playlist-style and
+// single-entry responses are tolerated.
+type searchEntry struct {
+	ID           string        `json:"id"`
+	Title        string        `json:"title"`
+	Uploader     string        `json:"uploader"`
+	Channel      string        `json:"channel"`
+	Artist       string        `json:"artist"`
+	URL          string        `json:"url"`
+	WebpageURL   string        `json:"webpage_url"`
+	PermalinkURL string        `json:"permalink_url"`
+	Duration     float64       `json:"duration"`
+	Entries      []searchEntry `json:"entries"`
+}
+
+type searchMode int
+
+const (
+	modeYouTubeMusic searchMode = iota
+	modeYouTube
+	modeSoundCloud
+)
+
 // SearchMusic queries YouTube Music's search page for suggestions and returns
-// lightweight tracks whose Query points at the YouTube Music watch URL. No
-// stream URLs are extracted here; playback resolves them fresh. If the YouTube
-// Music search endpoint fails or yields nothing, it falls back to a regular
-// yt-dlp YouTube search so suggestions stay reliable.
+// lightweight tracks whose Query points at the YouTube Music watch URL. If the
+// YouTube Music search fails it falls back to regular YouTube.
 func SearchMusic(ctx context.Context, query string, limit int) ([]track.Track, error) {
+	return SearchWithSource(ctx, query, "youtube-music", limit)
+}
+
+// SearchWithSource searches the chosen source for suggestions. No stream URLs
+// are extracted; tracks only carry metadata and a durable watch/page URL.
+func SearchWithSource(ctx context.Context, query, source string, limit int) ([]track.Track, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil, errors.New("search query cannot be empty")
@@ -280,31 +388,129 @@ func SearchMusic(ctx context.Context, query string, limit int) ([]track.Track, e
 	if limit <= 0 {
 		limit = 8
 	}
-
-	musicTarget := "https://music.youtube.com/search?q=" + url.QueryEscape(q)
-	tracks, musicErr := searchFlat(ctx, musicTarget, limit)
-	if musicErr == nil && len(tracks) > 0 {
-		return tracks, nil
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	source = NormalizeSource(source)
+	if !ValidSource(source) {
+		return nil, fmt.Errorf("unknown source %q (valid: %s)", source, strings.Join(SourceChoices, ", "))
 	}
 
-	fallbackTarget := "ytsearch" + strconv.Itoa(limit) + ":" + q
-	tracks, fallbackErr := searchFlat(ctx, fallbackTarget, limit)
-	if fallbackErr != nil {
-		if musicErr != nil {
-			return nil, fmt.Errorf("youtube music search failed: %v; fallback failed: %w", musicErr, fallbackErr)
+	switch source {
+	case "youtube-music":
+		tracks, musicErr := searchYouTubeMusic(ctx, q, limit)
+		if musicErr == nil && len(tracks) > 0 {
+			return tracks, nil
 		}
-		return nil, fallbackErr
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		tracks, ytErr := searchYouTube(ctx, q, limit)
+		if ytErr != nil {
+			if musicErr != nil {
+				return nil, fmt.Errorf("youtube music search failed: %v; fallback failed: %w", musicErr, ytErr)
+			}
+			return nil, ytErr
+		}
+		return tracks, nil
+
+	case "youtube":
+		return searchYouTube(ctx, q, limit)
+
+	case "soundcloud":
+		return searchSoundCloud(ctx, q, limit)
+
+	default: // auto: try each source in order
+		var errs []string
+		if tracks, err := searchYouTubeMusic(ctx, q, limit); err == nil && len(tracks) > 0 {
+			return tracks, nil
+		} else if err != nil {
+			errs = append(errs, "youtube-music: "+err.Error())
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if tracks, err := searchYouTube(ctx, q, limit); err == nil && len(tracks) > 0 {
+			return tracks, nil
+		} else if err != nil {
+			errs = append(errs, "youtube: "+err.Error())
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if tracks, err := searchSoundCloud(ctx, q, limit); err == nil && len(tracks) > 0 {
+			return tracks, nil
+		} else if err != nil {
+			errs = append(errs, "soundcloud: "+err.Error())
+		}
+		if len(errs) == 0 {
+			return nil, errors.New("no search results")
+		}
+		return nil, fmt.Errorf("search failed on all sources: %s", strings.Join(errs, "; "))
+	}
+}
+
+func searchYouTubeMusic(ctx context.Context, q string, limit int) ([]track.Track, error) {
+	target := "https://music.youtube.com/search?q=" + url.QueryEscape(q)
+	tracks, err := fetchFlat(ctx, target, limit, modeYouTubeMusic, "search")
+	if err != nil {
+		return nil, err
 	}
 	if len(tracks) == 0 {
-		return nil, errors.New("no search results")
+		return nil, errors.New("no YouTube Music results")
 	}
 	return tracks, nil
 }
 
-func searchFlat(ctx context.Context, target string, limit int) ([]track.Track, error) {
+func searchYouTube(ctx context.Context, q string, limit int) ([]track.Track, error) {
+	target := "ytsearch" + strconv.Itoa(limit) + ":" + q
+	tracks, err := fetchFlat(ctx, target, limit, modeYouTube, "search")
+	if err != nil {
+		return nil, err
+	}
+	if len(tracks) == 0 {
+		return nil, errors.New("no YouTube results")
+	}
+	return tracks, nil
+}
+
+func searchSoundCloud(ctx context.Context, q string, limit int) ([]track.Track, error) {
+	target := "scsearch" + strconv.Itoa(limit) + ":" + q
+	tracks, err := fetchFlat(ctx, target, limit, modeSoundCloud, "search")
+	if err != nil {
+		return nil, err
+	}
+	if len(tracks) == 0 {
+		return nil, errors.New("no SoundCloud results")
+	}
+	return tracks, nil
+}
+
+// FetchPlaylistTracks reads metadata for a public playlist URL (YouTube,
+// YouTube Music, SoundCloud, etc.) using yt-dlp's flat playlist extraction.
+// A limit <= 0 imports all entries.
+func FetchPlaylistTracks(ctx context.Context, target string, limit int) ([]track.Track, error) {
+	q := strings.TrimSpace(target)
+	if q == "" {
+		return nil, errors.New("playlist URL cannot be empty")
+	}
+	lower := strings.ToLower(q)
+	mode := modeYouTube
+	switch {
+	case strings.Contains(lower, "music.youtube.com"):
+		mode = modeYouTubeMusic
+	case strings.Contains(lower, "soundcloud.com"):
+		mode = modeSoundCloud
+	}
+	tracks, err := fetchFlat(ctx, q, limit, mode, "playlist")
+	if err != nil {
+		return nil, err
+	}
+	if len(tracks) == 0 {
+		return nil, errors.New("no tracks found in playlist")
+	}
+	return tracks, nil
+}
+
+// fetchFlat runs yt-dlp with --flat-playlist and converts entries to tracks.
+func fetchFlat(ctx context.Context, target string, limit int, mode searchMode, what string) ([]track.Track, error) {
 	args := []string{
 		"--flat-playlist",
 		"--no-warnings",
@@ -312,10 +518,12 @@ func searchFlat(ctx context.Context, target string, limit int) ([]track.Track, e
 		"--socket-timeout", "10",
 		"--retries", "1",
 		"--extractor-retries", "1",
-		"--playlist-end", strconv.Itoa(limit),
-		"--dump-single-json",
-		target,
 	}
+	if limit > 0 {
+		args = append(args, "--playlist-end", strconv.Itoa(limit))
+	}
+	args = append(args, "--dump-single-json", target)
+
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -323,49 +531,71 @@ func searchFlat(ctx context.Context, target string, limit int) ([]track.Track, e
 	if err := cmd.Run(); err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
-			return nil, fmt.Errorf("yt-dlp search failed: %w (%s)", err, errMsg)
+			return nil, fmt.Errorf("yt-dlp %s failed: %w (%s)", what, err, errMsg)
 		}
-		return nil, fmt.Errorf("yt-dlp search failed: %w", err)
+		return nil, fmt.Errorf("yt-dlp %s failed: %w", what, err)
 	}
 
 	var root searchEntry
 	if err := json.Unmarshal(stdout.Bytes(), &root); err != nil {
-		return nil, fmt.Errorf("parse yt-dlp search json: %w", err)
+		return nil, fmt.Errorf("parse yt-dlp %s json: %w", what, err)
 	}
 	entries := root.Entries
-	if len(entries) == 0 && (root.Title != "" || root.ID != "") {
+	if len(entries) == 0 && (root.Title != "" || root.ID != "" || root.URL != "" || root.WebpageURL != "") {
 		entries = []searchEntry{root}
 	}
 
-	results := make([]track.Track, 0, limit)
+	results := make([]track.Track, 0, len(entries))
 	for _, e := range entries {
-		if len(results) >= limit {
+		if limit > 0 && len(results) >= limit {
 			break
 		}
-		watchURL := musicWatchURL(e)
-		if watchURL == "" {
+		trk, ok := entryToTrack(e, mode)
+		if !ok {
 			continue
 		}
-		title := oneLine(e.Title)
-		if title == "" {
-			continue
-		}
-		artist := oneLine(firstNonEmpty(e.Artist, e.Uploader, e.Channel))
-		artist = strings.TrimSpace(strings.TrimSuffix(artist, " - Topic"))
-		results = append(results, track.Track{
-			Title:    title,
-			Artist:   artist,
-			Query:    watchURL,
-			Duration: time.Duration(e.Duration * float64(time.Second)),
-		})
+		results = append(results, trk)
 	}
 	return results, nil
 }
 
-// musicWatchURL derives a YouTube Music watch URL from a flat search entry.
-// Playlist/channel entries without a video id are skipped so suggestions only
-// contain playable songs.
+func entryToTrack(e searchEntry, mode searchMode) (track.Track, bool) {
+	title := oneLine(e.Title)
+	if title == "" {
+		return track.Track{}, false
+	}
+	var query string
+	if mode == modeSoundCloud {
+		query = soundCloudURL(e)
+	} else {
+		query = youtubeWatchURL(e, mode == modeYouTubeMusic)
+	}
+	if query == "" {
+		return track.Track{}, false
+	}
+	artist := oneLine(firstNonEmpty(e.Artist, e.Uploader, e.Channel))
+	artist = strings.TrimSpace(strings.TrimSuffix(artist, " - Topic"))
+	return track.Track{
+		Title:    title,
+		Artist:   artist,
+		Query:    query,
+		Duration: time.Duration(e.Duration * float64(time.Second)),
+		// YouTube-family search/playlist results are video pages; SoundCloud
+		// items are treated as audio unless resolved metadata says otherwise.
+		Video: mode != modeSoundCloud || isVideoURL(query),
+	}, true
+}
+
+// musicWatchURL derives a YouTube Music watch URL from a flat entry. Kept as a
+// helper for tests and callers that specifically want YouTube Music URLs.
 func musicWatchURL(e searchEntry) string {
+	return youtubeWatchURL(e, true)
+}
+
+// youtubeWatchURL derives a canonical watch URL from a flat search/playlist
+// entry. Playlist/channel entries without a video id are skipped so
+// suggestions only contain playable tracks.
+func youtubeWatchURL(e searchEntry, preferMusic bool) string {
 	rawURL := strings.TrimSpace(e.WebpageURL)
 	entryURL := strings.TrimSpace(e.URL)
 	if rawURL == "" && looksLikeURL(entryURL) {
@@ -387,13 +617,36 @@ func musicWatchURL(e searchEntry) string {
 		id = entryURL
 	}
 	if id != "" && looksLikeVideoID(id) {
-		return "https://music.youtube.com/watch?v=" + id
+		host := "https://www.youtube.com"
+		if preferMusic {
+			host = "https://music.youtube.com"
+		}
+		return host + "/watch?v=" + id
 	}
 	if looksLikeURL(rawURL) {
 		return rawURL
 	}
 	if looksLikeURL(entryURL) {
 		return entryURL
+	}
+	return ""
+}
+
+func soundCloudURL(e searchEntry) string {
+	candidates := []string{
+		strings.TrimSpace(e.WebpageURL),
+		strings.TrimSpace(e.PermalinkURL),
+		strings.TrimSpace(e.URL),
+	}
+	for _, cand := range candidates {
+		if !looksLikeURL(cand) {
+			continue
+		}
+		lower := strings.ToLower(cand)
+		if strings.Contains(lower, "/search") || strings.Contains(lower, "/discover") || strings.Contains(lower, "/you/library") {
+			continue
+		}
+		return cand
 	}
 	return ""
 }

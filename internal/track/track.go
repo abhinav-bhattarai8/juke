@@ -15,10 +15,14 @@ import (
 // time. Query is the durable reference (a YouTube Music / YouTube URL or the
 // original search query) used to resolve that fresh stream.
 type Track struct {
-	Title       string            `json:"title"`
-	Artist      string            `json:"artist,omitempty"`
-	Query       string            `json:"query,omitempty"`
-	Duration    time.Duration     `json:"duration,omitempty"`
+	Title    string        `json:"title"`
+	Artist   string        `json:"artist,omitempty"`
+	Query    string        `json:"query,omitempty"`
+	Duration time.Duration `json:"duration,omitempty"`
+	// Video is true when the track came from a video source (YouTube/YouTube
+	// Music watch pages, other video sites, or yt-dlp formats with video). It
+	// lets the TUI enable the retro VHS/video feel only for video tracks.
+	Video       bool              `json:"video,omitempty"`
 	StreamURL   string            `json:"-"`
 	HTTPHeaders map[string]string `json:"-"`
 }
