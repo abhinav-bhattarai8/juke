@@ -129,24 +129,87 @@ func TestPlaylistModalsAndVisualizerStates(t *testing.T) {
 		t.Fatalf("new playlist with track not found: %+v", m.libraryCollections)
 	}
 
-	// Visualizer and VHS helpers should render non-empty content while playing.
-	if got := m.renderVisualizerLine(80); got == "" {
-		t.Fatal("visualizer line empty")
-	}
-	if len(m.renderVHSFrame(80)) == 0 {
+	// Every visualizer style should render content while playing, and the VHS
+	// frame should wrap the chosen style without panics.
+	if len(m.renderVHSFrame(80, m.cfg.Visualizer, true)) == 0 {
 		t.Fatal("VHS frame empty")
 	}
-	for _, style := range []string{"bars", "blocks", "wave", "off"} {
+	for _, style := range []string{"bars", "blocks", "wave", "dots", "spectrum"} {
 		m.cfg.Visualizer = style
-		if m.showVizLine() && m.renderVisualizerLine(80) == "" {
-			t.Fatalf("visualizer line empty for style %q", style)
+		lines := m.renderVisualizerLines(style, 40, 4, 7, true)
+		if len(lines) != 4 {
+			t.Fatalf("style %q rendered %d lines, want 4", style, len(lines))
 		}
+		nonEmpty := false
+		for _, l := range lines {
+			if strings.TrimSpace(l) != "" {
+				nonEmpty = true
+			}
+		}
+		if !nonEmpty {
+			t.Fatalf("style %q rendered blank lines", style)
+		}
+	}
+	m.cfg.Visualizer = "bars"
+	m.tab = tabNow
+	if out := m.View(); strings.Contains(out, "space pause · n/p next/prev · [ ] seek") == false {
+		t.Fatalf("footer hints missing from Now view:\n%s", out)
 	}
 
 	// Lyrics tab renders without a fetch having completed.
 	m.tab = tabLyrics
 	if out := m.View(); !strings.Contains(out, "LYRICS") {
 		t.Fatalf("lyrics view missing header:\n%s", out)
+	}
+}
+
+func TestSplitViewAndMarquee(t *testing.T) {
+	m := testModel(t)
+	m.Update(key("\\"))
+	if !m.split {
+		t.Fatal("expected split view to open")
+	}
+	if m.focusPane != 0 {
+		t.Fatalf("focusPane = %d, want 0", m.focusPane)
+	}
+	focusedBefore := m.tab
+	companionBefore := m.splitTab
+	m.Update(key("w"))
+	if m.focusPane != 1 || m.tab != companionBefore || m.splitTab != focusedBefore {
+		t.Fatalf("focus swap failed: tab=%d splitTab=%d focus=%d", m.tab, m.splitTab, m.focusPane)
+	}
+	out := m.View()
+	if !strings.Contains(out, "│") {
+		t.Fatalf("expected pane divider in split view:\n%s", out)
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("split view rendered %d lines, want 30", len(lines))
+	}
+	m.Update(key("\\"))
+	if m.split {
+		t.Fatal("expected split view to close")
+	}
+
+	long := "This is a very long song title that should scroll across the player"
+	a := marquee(long, 20, 0)
+	b := marquee(long, 20, 30)
+	if a == b {
+		t.Fatalf("marquee did not animate: %q", a)
+	}
+	if marquee("Short", 20, 5) != "Short" {
+		t.Fatal("short title should not scroll")
+	}
+}
+
+func TestSettingsDashboardShowsAllOptions(t *testing.T) {
+	m := testModel(t)
+	m.tab = tabSettings
+	out := m.View()
+	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Retro video feel", "Repeat", "Shuffle", "Download folder", "Color"} {
+		if !strings.Contains(out, label) {
+			t.Errorf("settings view missing %q:\n%s", label, out)
+		}
 	}
 }
 

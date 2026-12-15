@@ -9,6 +9,8 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -114,6 +116,15 @@ type lyricsDoneMsg struct {
 	err    error
 }
 
+type videoReadyMsg struct {
+	args []string
+	err  error
+}
+
+type videoDoneMsg struct {
+	err error
+}
+
 // collection is a virtual library row: Liked, a user playlist or Downloads.
 type collection struct {
 	name      string
@@ -129,7 +140,13 @@ type Model struct {
 	theme themeStyles
 
 	width, height int
-	tab           int
+	tab           int // focused/active view
+
+	// Side-by-side layout. splitTab is the companion view; when focus moves to
+	// it, tab and splitTab are swapped so tab always remains the focused view.
+	split     bool
+	splitTab  int
+	focusPane int // 0 = focused view on the left, 1 = focused view on the right
 
 	// Animation and status.
 	state      player.State
@@ -381,6 +398,33 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case videoReadyMsg:
+		m.busy = false
+		m.busyLabel = ""
+		if msg.err != nil {
+			m.setNotice("Video failed: " + msg.err.Error())
+			return m, nil
+		}
+		// Hand the terminal to foreground mpv for the actual video, then the
+		// TUI resumes on the alt screen when mpv exits.
+		m.mgr.Player.Reset()
+		m.state = player.StateNotRunning
+		m.position = 0
+		m.duration = 0
+		cmd := exec.Command("mpv", msg.args...)
+		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+			return videoDoneMsg{err: err}
+		})
+
+	case videoDoneMsg:
+		m.reloadAll()
+		if msg.err != nil {
+			m.setNotice("Video playback error: " + msg.err.Error())
+		} else {
+			m.setNotice("Video finished")
+		}
+		return m, fetchStatusCmd(m.mgr)
+
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -485,6 +529,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "v":
 		m.cycleVisualizer(1)
 		return m, nil
+	case "D":
+		return m, m.downloadSelected()
+	case "V":
+		return m, m.watchVideoCmd()
+	case "\\":
+		return m, m.toggleSplit()
+	case "w":
+		return m, m.toggleSplitFocus()
 	case "m":
 		m.cycleRepeat(1)
 		return m, nil
@@ -891,6 +943,42 @@ func (m *Model) switchTab(tab int) tea.Cmd {
 	return nil
 }
 
+// toggleSplit turns the side-by-side layout on or off. The first time it opens
+// Now beside Lyrics when on Now, or Now beside any other focused view.
+func (m *Model) toggleSplit() tea.Cmd {
+	if m.split {
+		m.split = false
+		m.focusPane = 0
+		m.blurSearchInput()
+		m.setNotice("Side-by-side view off")
+		return nil
+	}
+	m.split = true
+	m.focusPane = 0
+	if m.tab == tabNow {
+		m.splitTab = tabLyrics
+	} else {
+		m.splitTab = tabNow
+	}
+	m.reloadAll()
+	m.setNotice("Side-by-side on · w switches pane · 1-7 changes focused view")
+	return nil
+}
+
+// toggleSplitFocus swaps focus between the two side-by-side panes.
+func (m *Model) toggleSplitFocus() tea.Cmd {
+	if !m.split {
+		m.setNotice("Side-by-side is off — press \\ to open it")
+		return nil
+	}
+	m.blurSearchInput()
+	m.tab, m.splitTab = m.splitTab, m.tab
+	m.focusPane = 1 - m.focusPane
+	m.reloadAll()
+	m.setNotice("Focused: " + tabNames[m.tab])
+	return nil
+}
+
 func (m *Model) setNotice(s string) {
 	m.notice = s
 }
@@ -1257,7 +1345,7 @@ func (m *Model) ensureLyrics() tea.Cmd {
 
 // --- Like ------------------------------------------------------------------
 
-// likeTarget picks the most relevant track for the `l`, `P` shortcuts: the
+// likeTarget picks the most relevant track for the `l`, `P`, `D` shortcuts: the
 // selected item in list views, or the currently playing track otherwise.
 func (m *Model) likeTarget() (track.Track, bool) {
 	switch m.tab {
@@ -1286,6 +1374,89 @@ func (m *Model) likeTarget() (track.Track, bool) {
 		return *m.nowPlaying, true
 	}
 	return track.Track{}, false
+}
+
+// downloadSelected saves the selected/current track into the configured
+// download folder using the configured format, without interrupting playback.
+func (m *Model) downloadSelected() tea.Cmd {
+	trk, ok := m.likeTarget()
+	if !ok {
+		m.setNotice("Nothing to download — play or select a track first")
+		return nil
+	}
+	if m.busy {
+		m.setNotice("Busy: " + m.busyLabel)
+		return nil
+	}
+	if trk.Query != "" {
+		if info, err := os.Stat(trk.Query); err == nil && !info.IsDir() {
+			m.setNotice("Already local: " + trk.Query)
+			return nil
+		}
+	}
+	dir := m.cfg.DownloadDir
+	format := m.cfg.DownloadFormat
+	m.busy = true
+	m.busyLabel = "Downloading"
+	m.setNotice("Downloading " + trk.DisplayName() + " → " + dir)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		saved, err := download.Download(ctx, trk, dir, format)
+		if err != nil {
+			return actionDoneMsg{label: "Download", err: err}
+		}
+		return actionDoneMsg{label: "Download", notice: "Saved: " + saved}
+	}
+}
+
+// watchVideoCmd resolves a real video stream for the selected/current track
+// and prepares an mpv terminal-video invocation (V key).
+func (m *Model) watchVideoCmd() tea.Cmd {
+	trk, ok := m.likeTarget()
+	if !ok {
+		m.setNotice("Nothing to watch — play or select a video track first")
+		return nil
+	}
+	if m.busy {
+		m.setNotice("Busy: " + m.busyLabel)
+		return nil
+	}
+	target := strings.TrimSpace(trk.Query)
+	if target == "" {
+		target = strings.TrimSpace(strings.TrimSpace(trk.Title) + " " + strings.TrimSpace(trk.Artist))
+	}
+	if target == "" {
+		m.setNotice("Track has no URL or query for video playback")
+		return nil
+	}
+	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		m.setNotice("Video mode needs a video URL or search, not a local audio file")
+		return nil
+	}
+	m.busy = true
+	m.busyLabel = "Preparing terminal video"
+	m.setNotice("Resolving video stream…")
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		var lastErr error
+		for _, profile := range resolver.DefaultPlayerClients {
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 12*time.Second)
+			resolved, err := resolver.ResolveVideoWithClient(attemptCtx, target, profile)
+			attemptCancel()
+			if err == nil && strings.TrimSpace(resolved.StreamURL) != "" {
+				return videoReadyMsg{args: player.TerminalVideoArgs(resolved.StreamURL, resolved.HTTPHeaders, "tct")}
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no playable video stream found")
+		}
+		return videoReadyMsg{err: lastErr}
+	}
 }
 
 func (m *Model) toggleLikeSelected() tea.Cmd {

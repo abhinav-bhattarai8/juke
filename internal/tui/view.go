@@ -19,10 +19,9 @@ import (
 
 // --- Themes ----------------------------------------------------------------
 //
-// Themes are stored as lipgloss styles in Model.theme so the customization
-// dashboard can switch palettes instantly. "mono" uses reverse-video
-// selection and no colors; the other themes are high-contrast on dark
-// terminals. "retro" is a CRT/VHS amber-green-magenta palette.
+// Themes live in Model.theme so the Setup dashboard can switch palettes live.
+// "mono" uses reverse-video selection and no colors; the rest are built for
+// high contrast on dark terminals. "retro" is a CRT/VHS palette.
 
 type themeStyles struct {
 	Name        string
@@ -64,6 +63,18 @@ func newTheme(name string) themeStyles {
 		accent, amber, green, pink = "#FFB000", "#FFD75E", "#33FF66", "#FF3B6B"
 		ink, muted = "#0A0A0A", "#7A8F5A"
 		colors = []lipgloss.Color{"#33FF66", "#FFB000", "#FF3B6B", "#00E5FF"}
+	case "dracula":
+		accent, amber, green, pink = "#BD93F9", "#F1FA8C", "#50FA7B", "#FF79C6"
+		ink, muted = "#1E1F29", "#6272A4"
+		colors = []lipgloss.Color{"#BD93F9", "#FF79C6", "#50FA7B", "#8BE9FD"}
+	case "gruvbox":
+		accent, amber, green, pink = "#FABD2F", "#FE8019", "#B8BB26", "#FB4934"
+		ink, muted = "#1D2021", "#928374"
+		colors = []lipgloss.Color{"#FE8019", "#FABD2F", "#B8BB26", "#FB4934"}
+	case "nord":
+		accent, amber, green, pink = "#88C0D0", "#EBCB8B", "#A3BE8C", "#BF616A"
+		ink, muted = "#2E3440", "#7B88A1"
+		colors = []lipgloss.Color{"#88C0D0", "#81A1C1", "#A3BE8C", "#EBCB8B"}
 	case "mono":
 		accent, amber, green, pink = "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF"
 		ink, muted = "#000000", "#A0A0A0"
@@ -103,7 +114,7 @@ func newTheme(name string) themeStyles {
 	}
 }
 
-// --- Width helpers ---------------------------------------------------------
+// --- Width / layout helpers ------------------------------------------------
 
 // truncate shortens plain text to maxWidth terminal cells, appending an ellipsis.
 func truncate(s string, maxWidth int) string {
@@ -151,6 +162,30 @@ func padLeft(s string, width int) string {
 		return truncate(s, width)
 	}
 	return strings.Repeat(" ", width-runewidth.StringWidth(s)) + s
+}
+
+// padDisplay pads an ANSI-styled string with spaces to width terminal cells.
+func padDisplay(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	diff := width - lipgloss.Width(s)
+	if diff > 0 {
+		return s + strings.Repeat(" ", diff)
+	}
+	return s
+}
+
+// centerLine centers an ANSI-styled line using its display width.
+func centerLine(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	sw := lipgloss.Width(s)
+	if sw >= width {
+		return s
+	}
+	return strings.Repeat(" ", (width-sw)/2) + s
 }
 
 func maxInt(a, b int) int {
@@ -207,25 +242,19 @@ func listWindow(cursor, total, maxRows int) (int, int) {
 
 // --- Top-level view --------------------------------------------------------
 
-// View renders the full screen: top tab bar, live now-playing strip, optional
-// visualizer/VHS line, body and footer. Total line count is kept within the
-// terminal height.
+// View renders the tab bar, the main body (single view or side-by-side panes),
+// and a compact footer. The big player only lives on the Now view — there is
+// no duplicated now-playing bar or visualizer strip on top of every screen.
 func (m *Model) View() string {
 	if m.width <= 0 || m.height <= 0 {
 		return " juke ♪ loading..."
 	}
 	w, h := m.width, m.height
 
-	topLines := []string{m.renderTopBar(w), m.renderNowBar(w)}
-	hasVizLine := m.showVizLine()
-	if hasVizLine {
-		topLines = append(topLines, m.renderVisualizerLine(w))
-	}
+	top := m.renderTopBar(w)
 	separator := m.theme.Divider.Render(strings.Repeat("─", maxInt(1, w)))
-	topLines = append(topLines, separator)
-
-	// Footer: separator + notice + key hints = 3 lines.
-	bodyHeight := h - len(topLines) - 3
+	// top(1) + sep(1) + body + sep(1) + notice(1) + keys(1) = body + 5.
+	bodyHeight := h - 5
 	if bodyHeight < 1 {
 		bodyHeight = 1
 	}
@@ -234,13 +263,11 @@ func (m *Model) View() string {
 	if m.modal != modalNone {
 		body = m.renderModalBody(w, bodyHeight)
 	} else {
-		body = strings.Join(padLines(m.renderBody(w, bodyHeight), bodyHeight), "\n")
+		body = m.renderMainBody(w, bodyHeight)
 	}
 	notice := m.renderNotice(w)
 	keys := m.theme.Dim.Render(truncate(m.keyHints(), maxInt(1, w)))
-
-	parts := append(topLines, body, separator, notice, keys)
-	return strings.Join(parts, "\n")
+	return strings.Join([]string{top, separator, body, separator, notice, keys}, "\n")
 }
 
 func (m *Model) renderTopBar(w int) string {
@@ -262,9 +289,71 @@ func (m *Model) renderTopBar(w int) string {
 	return styled
 }
 
-// videoFeelActive reports whether the retro VHS/CRT overlay should render for
-// the current track. "auto" triggers for tracks whose durable reference is a
-// video page (YouTube/YouTube Music watch URLs, Vimeo, etc.).
+// renderMainBody renders one view full-width, or two panes side by side when
+// split mode is on. The focused view is always m.tab; its visual position is
+// controlled by focusPane.
+func (m *Model) renderMainBody(w, h int) string {
+	if !m.split || w < 48 {
+		return strings.Join(padLines(m.renderViewTab(m.tab, w, h), h), "\n")
+	}
+	leftTab, rightTab := m.tab, m.splitTab
+	leftFocused := true
+	if m.focusPane == 1 {
+		leftTab, rightTab = m.splitTab, m.tab
+		leftFocused = false
+	}
+	leftW := (w - 3) / 2
+	rightW := w - leftW - 3
+	leftLines := m.renderPane(leftTab, leftW, h, leftFocused)
+	rightLines := m.renderPane(rightTab, rightW, h, !leftFocused)
+	divider := m.theme.Divider.Render(" │ ")
+	out := make([]string, h)
+	for i := 0; i < h; i++ {
+		out[i] = padDisplay(leftLines[i], leftW) + divider + padDisplay(rightLines[i], rightW)
+	}
+	return strings.Join(out, "\n")
+}
+
+func (m *Model) renderPane(tab, w, h int, focused bool) []string {
+	headerText := " " + tabNames[tab] + " "
+	header := m.theme.Dim.Render(headerText)
+	if focused {
+		header = m.theme.TabActive.Render(headerText)
+	}
+	lines := make([]string, 0, maxInt(1, h))
+	lines = append(lines, header)
+	if h > 1 {
+		lines = append(lines, padLines(m.renderViewTab(tab, w, h-1), h-1)...)
+	}
+	return lines
+}
+
+func (m *Model) renderViewTab(tab, w, h int) []string {
+	switch tab {
+	case tabNow:
+		return m.viewNow(w, h)
+	case tabSearch:
+		return m.viewSearch(w, h)
+	case tabQueue:
+		return m.viewQueue(w, h)
+	case tabLibrary:
+		return m.viewLibrary(w, h)
+	case tabHistory:
+		return m.viewHistory(w, h)
+	case tabLyrics:
+		return m.viewLyrics(w, h)
+	case tabSettings:
+		return m.viewSettings(w, h)
+	default:
+		return nil
+	}
+}
+
+// --- Animated player pieces ------------------------------------------------
+
+// videoFeelActive reports whether the retro VHS/CRT panel should render for the
+// current track. "auto" triggers for tracks flagged as video (YouTube,
+// YouTube Music, Vimeo, or yt-dlp formats with video), with a URL fallback.
 func (m *Model) videoFeelActive() bool {
 	switch strings.ToLower(strings.TrimSpace(m.cfg.VideoFeel)) {
 	case "off":
@@ -278,7 +367,6 @@ func (m *Model) videoFeelActive() bool {
 	if m.nowPlaying.Video {
 		return true
 	}
-	// Fallback for older saved tracks that predate the Video flag.
 	q := strings.ToLower(m.nowPlaying.Query)
 	return strings.Contains(q, "youtube.com/watch") ||
 		strings.Contains(q, "youtu.be/") ||
@@ -291,6 +379,8 @@ func spinnerFrames(style string) []string {
 	switch style {
 	case "dots":
 		return []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	case "tape":
+		return []string{"◴", "◷", "◶", "◵"}
 	case "off":
 		return []string{"▶"}
 	default: // vinyl
@@ -298,18 +388,21 @@ func spinnerFrames(style string) []string {
 	}
 }
 
-func (m *Model) spinnerGlyph() string {
+func (m *Model) artGlyph() string {
 	if m.state == player.StatePaused {
 		return "⏸"
 	}
-	if m.state == player.StatePlaying {
-		if m.cfg.Spinner == "off" {
-			return "▶"
-		}
-		frames := spinnerFrames(m.cfg.Spinner)
-		return frames[m.animFrame%len(frames)]
+	if m.state != player.StatePlaying {
+		return "◉"
 	}
-	return "■"
+	if m.cfg.Spinner == "off" {
+		return "♪"
+	}
+	frames := spinnerFrames(m.cfg.Spinner)
+	if len(frames) == 0 {
+		return "▶"
+	}
+	return frames[m.animFrame%len(frames)]
 }
 
 func (m *Model) previewSpinnerGlyph() string {
@@ -317,6 +410,9 @@ func (m *Model) previewSpinnerGlyph() string {
 		return "♪"
 	}
 	frames := spinnerFrames(m.cfg.Spinner)
+	if len(frames) == 0 {
+		return "♪"
+	}
 	return frames[m.tickCount%len(frames)]
 }
 
@@ -337,116 +433,57 @@ func trackingNoise(frame, width int) string {
 	return b.String()
 }
 
-func (m *Model) showVizLine() bool {
-	return m.cfg.Visualizer != "off" || m.videoFeelActive()
+// marquee horizontally scrolls text that is wider than maxWidth, looping with
+// a separator gap. Short text is returned unchanged.
+func marquee(text string, maxWidth, frame int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(text) <= maxWidth {
+		return text
+	}
+	const gap = "   •   "
+	runes := []rune(text + gap)
+	total := len(runes)
+	if total == 0 {
+		return ""
+	}
+	offset := (frame / 3) % total
+	var b strings.Builder
+	width := 0
+	for i := 0; i < total; i++ {
+		r := runes[(offset+i)%total]
+		rw := runewidth.RuneWidth(r)
+		if width+rw > maxWidth {
+			break
+		}
+		b.WriteRune(r)
+		width += rw
+	}
+	return strings.TrimRight(b.String(), " ")
 }
 
-func (m *Model) renderNowBar(w int) string {
-	// Active playback: animated record/spinner, title, and progress playhead.
-	if m.state == player.StatePlaying || m.state == player.StatePaused {
-		icon := m.spinnerGlyph()
-		label := "PLAYING"
-		iconStyle := m.theme.Green
-		if m.state == player.StatePaused {
-			label = "PAUSED"
-			iconStyle = m.theme.Amber
-		} else if m.videoFeelActive() {
-			label = "PLAY"
-		}
-
-		name := "Unknown track"
-		liked := false
-		if m.nowPlaying != nil {
-			name = m.nowPlaying.DisplayName()
-			liked = m.isLiked(*m.nowPlaying)
-		}
-
-		dur := m.duration
-		if dur <= 0 && m.nowPlaying != nil {
-			dur = m.nowPlaying.Duration
-		}
-		pos := m.position
-		if pos < 0 {
-			pos = 0
-		}
-		if dur > 0 && pos > dur {
-			pos = dur
-		}
-
-		hasProgress := dur > 0
-		barW := 16
-		if w < 80 {
-			barW = 10
-		}
-
-		rightPlain := ""
-		rightStyled := ""
-		if hasProgress {
-			rightPlain = strings.Repeat(" ", barW) + " " +
-				track.FormatDuration(pos) + "/" + track.FormatDuration(dur)
-			rightStyled = m.styledProgressBar(barW, pos, dur) + " " +
-				m.theme.Dim.Render(track.FormatDuration(pos)+"/"+track.FormatDuration(dur))
-		} else if m.nowPlaying != nil && m.nowPlaying.Duration > 0 {
-			rightPlain = " " + track.FormatDuration(m.nowPlaying.Duration)
-			rightStyled = m.theme.Dim.Render(rightPlain)
-		}
-
-		rightW := runewidth.StringWidth(rightPlain)
-		prefixPlain := icon + " " + label + " "
-		heartPlain := ""
-		if liked {
-			heartPlain = " ♥"
-		}
-		maxName := w - runewidth.StringWidth(prefixPlain) - runewidth.StringWidth(heartPlain) - rightW - 2
-		if maxName < 8 && rightPlain != "" {
-			rightPlain = ""
-			rightStyled = ""
-			maxName = w - runewidth.StringWidth(prefixPlain) - runewidth.StringWidth(heartPlain) - 1
-		}
-		if maxName < 4 {
-			maxName = 4
-		}
-		name = truncate(name, maxName)
-
-		leftStyled := iconStyle.Render(icon) + " " + m.theme.Now.Render(label) + " " + m.theme.Now.Render(name)
-		if liked {
-			leftStyled += m.theme.Pink.Render(" ♥")
-		}
-		if rightPlain == "" {
-			if lipgloss.Width(leftStyled) > w {
-				return m.theme.Now.Render(truncate(prefixPlain+name+heartPlain, w))
-			}
-			return leftStyled
-		}
-		gap := w - lipgloss.Width(leftStyled) - lipgloss.Width(rightStyled)
-		if gap < 1 {
-			gap = 1
-		}
-		line := leftStyled + strings.Repeat(" ", gap) + rightStyled
-		if lipgloss.Width(line) > w {
-			return truncate(prefixPlain+name+heartPlain+" "+rightPlain, w)
-		}
-		return line
+func (m *Model) bigRecordArtLines() []string {
+	g := m.artGlyph()
+	a, d := m.theme.Accent, m.theme.Dim
+	return []string{
+		a.Render("  .-═══════-.  "),
+		a.Render(".'  ") + d.Render("╭─────╮") + a.Render("  '."),
+		a.Render("/   ") + d.Render("│  ") + m.theme.Amber.Render(g) + d.Render("  │") + a.Render("   \\"),
+		a.Render("\\   ") + d.Render("│  ") + m.theme.Pink.Render("◉") + d.Render("  │") + a.Render("   /"),
+		a.Render("'.  ") + d.Render("╰─────╯") + a.Render("  '."),
+		a.Render("  '-═══════-'  "),
 	}
+}
 
-	// Idle / mpv not running.
-	icon, stateText := "■", "idle"
-	if m.state == player.StateNotRunning {
-		stateText = "mpv off"
+func (m *Model) compactRecordArtLines() []string {
+	g := m.artGlyph()
+	a := m.theme.Accent
+	return []string{
+		a.Render("╭─────────╮"),
+		a.Render("│  ") + m.theme.Amber.Render(g) + a.Render("   ◉  │"),
+		a.Render("╰─────────╯"),
 	}
-	plain := icon + " " + stateText
-	if m.videoFeelActive() && m.nowPlaying != nil {
-		plain = "■ STOP SP"
-	}
-	switch {
-	case m.nowPlaying != nil && m.state == player.StateIdle:
-		plain += " · last: " + m.nowPlaying.DisplayName()
-	case m.state == player.StateNotRunning:
-		plain += " · run play or / to search and start mpv"
-	default:
-		plain += " · press / to search YouTube Music"
-	}
-	return m.theme.Dim.Render(truncate(plain, w))
 }
 
 // styledProgressBar draws a moving playhead: filled bars up to the current
@@ -481,8 +518,8 @@ func (m *Model) styledProgressBar(width int, pos, dur time.Duration) string {
 // --- Visualizer ------------------------------------------------------------
 
 // visualizerLevelsFor computes animated equalizer heights (0..8) for count
-// bars. The motion is deterministic from the frame counter and the track
-// identity, giving each song its own rhythm pattern while staying lively.
+// bars. The motion is deterministic from the frame counter and track identity,
+// so each song gets its own rhythm while staying animated.
 func (m *Model) visualizerLevelsFor(frame, count int, active bool) []int {
 	levels := make([]int, count)
 	if count <= 0 || !active {
@@ -521,54 +558,69 @@ func (m *Model) visualizerLevelsFor(frame, count int, active bool) []int {
 	return levels
 }
 
-func (m *Model) visualizerLevels(count int) []int {
-	active := m.state == player.StatePlaying || m.state == player.StatePaused
-	return m.visualizerLevelsFor(m.animFrame, count, active)
+func (m *Model) vizCell(i int, cell string, dim bool) string {
+	if cell == "" || cell == " " {
+		return cell
+	}
+	if dim {
+		return m.theme.Dim.Render(cell)
+	}
+	if len(m.theme.Colors) > 0 {
+		st := lipgloss.NewStyle().Foreground(m.theme.Colors[i%len(m.theme.Colors)])
+		return st.Render(cell)
+	}
+	return cell
 }
 
-func (m *Model) compactBars(levels []int, idle bool) string {
-	glyphs := []rune(" ▁▂▃▄▅▆▇█")
-	var b strings.Builder
-	for i, lvl := range levels {
-		if idle {
-			b.WriteString(m.theme.Dim.Render("·"))
-			continue
-		}
-		if lvl < 0 {
-			lvl = 0
-		}
-		if lvl > 8 {
-			lvl = 8
-		}
-		ch := string(glyphs[lvl])
-		if len(m.theme.Colors) > 0 {
-			st := lipgloss.NewStyle().Foreground(m.theme.Colors[i%len(m.theme.Colors)])
-			b.WriteString(st.Render(ch))
-		} else {
-			b.WriteString(ch)
-		}
+// renderVisualizerLines renders the single selected visualization style.
+func (m *Model) renderVisualizerLines(style string, cols, rows, frame int, active bool) []string {
+	if style == "off" || cols <= 0 || rows <= 0 {
+		return nil
 	}
-	return b.String()
-}
-
-// bigVisualizerLines draws a multi-row block equalizer using half blocks for
-// smooth vertical levels.
-func (m *Model) bigVisualizerLines(cols, rows int) []string {
-	if cols > 40 {
-		cols = 40
-	}
-	if cols < 8 {
-		cols = 8
+	if cols < 4 {
+		cols = 4
 	}
 	if rows < 1 {
 		rows = 1
 	}
-	levels := m.visualizerLevels(cols)
+	switch style {
+	case "wave":
+		return m.waveLines(cols, rows, frame, active)
+	case "dots":
+		levels := m.visualizerLevelsFor(frame, cols, active)
+		return m.dotsLines(levels, rows, active)
+	case "blocks":
+		return m.blockLines(cols, rows, frame, active)
+	case "spectrum":
+		half := (cols + 1) / 2
+		halfLevels := m.visualizerLevelsFor(frame, half, active)
+		levels := make([]int, cols)
+		for i := 0; i < cols; i++ {
+			idx := i
+			if i >= half {
+				idx = cols - 1 - i
+			}
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(halfLevels) {
+				idx = len(halfLevels) - 1
+			}
+			levels[i] = halfLevels[idx]
+		}
+		return m.barLinesFromLevels(levels, rows, active)
+	default: // bars
+		levels := m.visualizerLevelsFor(frame, cols, active)
+		return m.barLinesFromLevels(levels, rows, active)
+	}
+}
+
+func (m *Model) barLinesFromLevels(levels []int, rows int, active bool) []string {
 	total := rows * 2
 	out := make([]string, rows)
 	for r := 0; r < rows; r++ {
-		var b strings.Builder
 		bottom := (rows - 1 - r) * 2
+		var b strings.Builder
 		for i, lvl := range levels {
 			if lvl > total {
 				lvl = total
@@ -584,11 +636,32 @@ func (m *Model) bigVisualizerLines(cols, rows int) []string {
 				b.WriteByte(' ')
 				continue
 			}
-			if len(m.theme.Colors) > 0 {
-				st := lipgloss.NewStyle().Foreground(m.theme.Colors[(i/2)%len(m.theme.Colors)])
-				b.WriteString(st.Render(cell))
+			b.WriteString(m.vizCell(i, cell, !active))
+		}
+		out[r] = b.String()
+	}
+	return out
+}
+
+func (m *Model) blockLines(cols, rows, frame int, active bool) []string {
+	bars := cols / 3
+	if bars < 1 {
+		bars = 1
+	}
+	levels := m.visualizerLevelsFor(frame, bars, active)
+	out := make([]string, rows)
+	for r := 0; r < rows; r++ {
+		cellsNeeded := rows - 1 - r
+		var b strings.Builder
+		for i, lvl := range levels {
+			filled := int(math.Ceil(float64(lvl) / 8.0 * float64(rows)))
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			if active && filled > cellsNeeded {
+				b.WriteString(m.vizCell(i, "██", false))
 			} else {
-				b.WriteString(cell)
+				b.WriteString("  ")
 			}
 		}
 		out[r] = b.String()
@@ -596,72 +669,74 @@ func (m *Model) bigVisualizerLines(cols, rows int) []string {
 	return out
 }
 
-// renderVisualizerLine is the always-visible strip under the now-playing bar.
-func (m *Model) renderVisualizerLine(w int) string {
-	videoFeel := m.videoFeelActive()
-	prefixPlain, prefixStyled := "", ""
-	suffixPlain, suffixStyled := "", ""
-	if videoFeel {
-		osd := "▶ PLAY SP"
-		switch m.state {
-		case player.StatePaused:
-			osd = "⏸ PAUSE SP"
-		case player.StateIdle, player.StateNotRunning:
-			osd = "■ STOP SP"
+func (m *Model) dotsLines(levels []int, rows int, active bool) []string {
+	out := make([]string, rows)
+	for r := 0; r < rows; r++ {
+		cellsNeeded := rows - 1 - r
+		var b strings.Builder
+		for i, lvl := range levels {
+			filled := int(math.Ceil(float64(lvl) / 8.0 * float64(rows)))
+			switch {
+			case !active:
+				b.WriteString(m.theme.Dim.Render("·"))
+			case filled > cellsNeeded:
+				b.WriteString(m.vizCell(i, "●", false))
+			default:
+				b.WriteByte(' ')
+			}
 		}
-		prefixPlain = osd + " "
-		prefixStyled = m.theme.Green.Render(osd) + " "
-		noise := trackingNoise(m.animFrame, 5)
-		suffixPlain = " " + noise
-		suffixStyled = " " + m.theme.Amber.Render(noise)
+		out[r] = b.String()
 	}
-
-	prefixW := runewidth.StringWidth(prefixPlain)
-	suffixW := runewidth.StringWidth(suffixPlain)
-	bars := w - prefixW - suffixW - 2
-	if bars > 40 {
-		bars = 40
-	}
-	if bars < 4 {
-		bars = 4
-	}
-	if prefixW+suffixW+bars+2 > w && suffixPlain != "" {
-		suffixPlain, suffixStyled, suffixW = "", "", 0
-		bars = w - prefixW - 2
-		if bars < 4 {
-			bars = 4
-		}
-	}
-	if prefixW+bars > w {
-		prefixPlain, prefixStyled, prefixW = "", "", 0
-		bars = w - 2
-		if bars < 4 {
-			bars = 4
-		}
-	}
-
-	barStyled := ""
-	if m.cfg.Visualizer == "off" {
-		barStyled = m.theme.Dim.Render(trackingNoise(m.animFrame, bars))
-	} else {
-		levels := m.visualizerLevels(bars)
-		active := m.state == player.StatePlaying || m.state == player.StatePaused
-		barStyled = m.compactBars(levels, !active)
-	}
-	line := " " + prefixStyled + barStyled + suffixStyled
-	plain := " " + prefixPlain + strings.Repeat(" ", bars) + suffixPlain
-	if lipgloss.Width(line) > w {
-		return truncate(plain, w)
-	}
-	return line
+	return out
 }
 
-// renderVHSFrame draws a framed retro CRT/VHS panel with the large equalizer,
-// play/pause OSD, shifting tracking noise and a tape timecode.
-func (m *Model) renderVHSFrame(w int) []string {
+func (m *Model) waveLines(cols, rows, frame int, active bool) []string {
+	grid := make([][]string, rows)
+	for r := range grid {
+		grid[r] = make([]string, cols)
+		for c := range grid[r] {
+			grid[r][c] = " "
+		}
+	}
+	if !active {
+		mid := rows / 2
+		for x := 0; x < cols; x++ {
+			grid[mid][x] = m.theme.Dim.Render("·")
+		}
+	} else {
+		phase := float64(frame) * 0.42
+		for x := 0; x < cols; x++ {
+			v := 0.5 +
+				0.33*math.Sin(float64(x)*0.33+phase) +
+				0.17*math.Sin(float64(x)*0.79-phase*1.7)
+			if v < 0 {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			row := int(math.Round((1 - v) * float64(rows-1)))
+			if row < 0 {
+				row = 0
+			}
+			if row >= rows {
+				row = rows - 1
+			}
+			grid[row][x] = m.vizCell(x, "●", false)
+		}
+	}
+	out := make([]string, rows)
+	for r := range grid {
+		out[r] = strings.Join(grid[r], "")
+	}
+	return out
+}
+
+// renderVHSFrame wraps the selected visualization (or a tracking-noise screen
+// when visualizer is off) in a retro CRT/VHS panel with OSD and timecode.
+func (m *Model) renderVHSFrame(w int, style string, active bool) []string {
 	innerW := w - 4
-	if innerW > 50 {
-		innerW = 50
+	if innerW > 56 {
+		innerW = 56
 	}
 	if innerW < 16 {
 		innerW = 16
@@ -691,19 +766,19 @@ func (m *Model) renderVHSFrame(w int) []string {
 	}
 
 	cols := innerW - 2
-	if cols < 8 {
-		cols = 8
-	}
 	var viz []string
-	if m.cfg.Visualizer == "off" {
+	if style == "off" {
 		for r := 0; r < 3; r++ {
 			viz = append(viz, m.theme.Dim.Render(trackingNoise(m.animFrame+r*3, cols)))
 		}
 	} else {
-		viz = m.bigVisualizerLines(cols, 3)
+		viz = m.renderVisualizerLines(style, cols, 3, m.animFrame, active)
+		for len(viz) < 3 {
+			viz = append(viz, strings.Repeat(" ", cols))
+		}
 	}
 	for _, v := range viz {
-		lines = append(lines, m.theme.Accent.Render("║")+" "+v+" "+m.theme.Accent.Render("║"))
+		lines = append(lines, m.theme.Accent.Render("║")+" "+padDisplay(v, cols)+" "+m.theme.Accent.Render("║"))
 	}
 
 	timecode := " " + track.FormatDuration(m.position) + " / " + track.FormatDuration(m.duration)
@@ -742,173 +817,205 @@ func (m *Model) keyHints() string {
 	switch m.tab {
 	case tabSearch:
 		if m.searchInputFocused {
-			return "type query · enter search · ctrl+s source · esc leave input · ctrl+c quit"
+			return "enter search · esc leave input · ctrl+s source · ctrl+c quit"
 		}
-		return "↑/↓ select · enter play · a queue · l like · P playlist · S source · / edit · q quit"
+		return "↑/↓ select · enter play · a queue · l like · P playlist · D download · S source · / edit · q quit"
 	case tabQueue:
-		return "↑/↓ select · enter play · d remove · c clear · n/p next/prev · space pause · l like · P playlist · q quit"
+		return "↑/↓ select · enter play · d remove · c clear · l like · P playlist · D download · q quit"
 	case tabLibrary:
-		return "tab switch pane · ↑/↓ select · enter play · N new · x delete · P add · l like · q quit"
+		return "tab pane · ↑/↓ select · enter play · N new · x delete · P add · l like · D download · q quit"
 	case tabHistory:
-		return "↑/↓ select · enter replay · c clear · l like · P playlist · space pause · q quit"
+		return "↑/↓ select · enter replay · c clear · l like · P playlist · D download · q quit"
 	case tabLyrics:
-		return "↑/↓ scroll plain lyrics · r refetch · space pause · n/p next/prev · l like · 6/7 tabs · q quit"
+		return "↑/↓ scroll · r refetch · space pause · n/p next/prev · q quit"
 	case tabSettings:
-		return "↑/↓ option · ←/→ or enter change · m repeat · z shuffle · r reload · q quit"
+		return "↑/↓ option · ←/→ change · enter edit folder · m repeat · z shuffle · q quit"
 	default:
-		return "space pause · s stop · n/p next/prev · [ ] seek · l like · P playlist · t theme · v visuals · m repeat · z shuffle · 6/7 tabs · q quit"
+		return "space pause · n/p next/prev · [ ] seek · l like · P playlist · D download · V video · \\ split · w pane · q quit"
 	}
 }
 
-// --- Body views ------------------------------------------------------------
+// --- Main Now Playing screen ----------------------------------------------
 
-func (m *Model) renderBody(w, h int) []string {
-	switch m.tab {
-	case tabNow:
-		return m.viewNow(w, h)
-	case tabSearch:
-		return m.viewSearch(w, h)
-	case tabQueue:
-		return m.viewQueue(w, h)
-	case tabLibrary:
-		return m.viewLibrary(w, h)
-	case tabHistory:
-		return m.viewHistory(w, h)
-	case tabLyrics:
-		return m.viewLyrics(w, h)
-	case tabSettings:
-		return m.viewSettings(w, h)
-	default:
+// viewNow is the big player screen. It shows only the single chosen
+// visualization (or a VHS panel for video tracks) and no duplicated strips.
+func (m *Model) viewNow(w, h int) []string {
+	if w < 1 {
 		return nil
 	}
-}
+	active := m.state == player.StatePlaying || m.state == player.StatePaused
 
-func (m *Model) isLiked(trk track.Track) bool {
-	key := trk.Identity()
-	if key == "" {
-		return false
-	}
-	for i := range m.liked {
-		if m.liked[i].Identity() == key {
-			return true
+	if m.nowPlaying == nil && !active {
+		lines := []string{"", ""}
+		if h >= 12 {
+			for _, a := range m.compactRecordArtLines() {
+				lines = append(lines, centerLine(a, w))
+			}
+			lines = append(lines, "")
 		}
-	}
-	return false
-}
-
-func (m *Model) recordArtLines() []string {
-	glyph := m.spinnerGlyph()
-	if m.state != player.StatePlaying && m.state != player.StatePaused {
-		glyph = "◉"
-	}
-	if m.cfg.Spinner == "off" && m.state == player.StatePlaying {
-		glyph = "♪"
-	}
-	if m.videoFeelActive() {
-		top := m.theme.Accent.Render(" ╔═══════════╗")
-		mid := m.theme.Accent.Render(" ║") + "  " + m.theme.Amber.Render(glyph) + m.theme.Accent.Render("  ▶  ◉  ║")
-		bot := m.theme.Accent.Render(" ╚═══════════╝")
-		return []string{top, mid, bot}
-	}
-	top := m.theme.Accent.Render(" ╭─────────╮")
-	mid := m.theme.Accent.Render(" │") + "  " + m.theme.Amber.Render(glyph) + m.theme.Accent.Render("  ◉   │")
-	bot := m.theme.Accent.Render(" ╰─────────╯")
-	return []string{top, mid, bot}
-}
-
-func (m *Model) viewNow(w, h int) []string {
-	lines := []string{m.theme.Accent.Render("NOW PLAYING"), ""}
-
-	if m.nowPlaying == nil {
 		lines = append(lines,
-			m.theme.Dim.Render("Nothing playing yet."),
-			m.theme.Dim.Render("Press / to search, or 7 for the customization dashboard."),
+			centerLine(m.theme.Accent.Render("♪  JUKE"), w),
+			"",
+			centerLine(m.theme.Dim.Render("Nothing playing yet"), w),
 		)
-		return lines
+		return centerVertically(lines, h)
 	}
 
-	np := *m.nowPlaying
-	art := m.recordArtLines()
-	artW := 12
-	if m.videoFeelActive() {
-		artW = 14
-	}
-	maxRight := w - artW - 2
-	if maxRight < 4 {
-		maxRight = 4
+	np := track.Track{}
+	if m.nowPlaying != nil {
+		np = *m.nowPlaying
 	}
 
-	titlePlain := np.Title
-	if strings.TrimSpace(titlePlain) == "" {
-		titlePlain = np.DisplayName()
+	lines := make([]string, 0, h)
+
+	useBigArt := h >= 19 && w >= 24
+	var art []string
+	if useBigArt {
+		art = m.bigRecordArtLines()
+	} else {
+		art = m.compactRecordArtLines()
 	}
-	if strings.TrimSpace(titlePlain) == "" {
+	if h >= len(art)+10 {
+		lines = append(lines, "")
+	}
+	for _, a := range art {
+		lines = append(lines, centerLine(a, w))
+	}
+	lines = append(lines, "")
+
+	// Moving marquee title.
+	titlePlain := strings.TrimSpace(np.Title)
+	if titlePlain == "" {
+		titlePlain = strings.TrimSpace(np.DisplayName())
+	}
+	if titlePlain == "" {
 		titlePlain = "Unknown track"
 	}
-	titleLine := m.theme.Now.Render(truncate(titlePlain, maxRight))
-	artistPlain := np.Artist
-	if strings.TrimSpace(artistPlain) == "" {
-		artistPlain = " "
+	titleMax := w - 4
+	if titleMax > 58 {
+		titleMax = 58
 	}
-	artistLine := m.theme.Amber.Render(truncate(artistPlain, maxRight))
+	if titleMax < 8 {
+		titleMax = maxInt(1, w-1)
+	}
+	lines = append(lines, centerLine(m.theme.Accent.Render(marquee(titlePlain, titleMax, m.animFrame)), w))
 
-	stateText := "idle"
+	if artist := strings.TrimSpace(np.Artist); artist != "" {
+		artistMax := w - 4
+		if artistMax > 52 {
+			artistMax = 52
+		}
+		if artistMax < 4 {
+			artistMax = maxInt(1, w-1)
+		}
+		lines = append(lines, centerLine(m.theme.Amber.Render(truncate(artist, artistMax)), w))
+	}
+
+	// Status badges.
+	badges := make([]string, 0, 5)
 	switch m.state {
 	case player.StatePlaying:
-		stateText = "playing"
+		badges = append(badges, m.theme.Green.Render("▶ playing"))
 	case player.StatePaused:
-		stateText = "paused"
+		badges = append(badges, m.theme.Amber.Render("⏸ paused"))
 	case player.StateNotRunning:
-		stateText = "mpv not running"
+		badges = append(badges, m.theme.Dim.Render("■ mpv off"))
+	default:
+		badges = append(badges, m.theme.Dim.Render("■ idle"))
 	}
-	statusLine := "Status: " + m.theme.Accent.Render(stateText)
 	if m.isLiked(np) {
-		statusLine += "  " + m.theme.Pink.Render("♥ Liked")
+		badges = append(badges, m.theme.Pink.Render("♥ liked"))
 	}
-	right := []string{titleLine, artistLine, statusLine}
-	for i := 0; i < 3; i++ {
-		lines = append(lines, art[i]+"  "+right[i])
+	if m.cfg.Repeat != "off" {
+		badges = append(badges, m.theme.Amber.Render("repeat "+m.cfg.Repeat))
 	}
+	if m.cfg.Shuffle {
+		badges = append(badges, m.theme.Amber.Render("shuffle"))
+	}
+	if m.videoFeelActive() {
+		badges = append(badges, m.theme.Green.Render("VHS"))
+	}
+	lines = append(lines, centerLine(strings.Join(badges, m.theme.Divider.Render(" · ")), w))
 
+	// Progress bar.
 	dur := m.duration
 	if dur <= 0 {
 		dur = np.Duration
 	}
 	if dur > 0 {
-		barW := 36
-		if w-20 < barW {
-			barW = w - 20
+		barW := 40
+		if w-16 < barW {
+			barW = w - 16
 		}
 		if barW < 8 {
 			barW = 8
 		}
 		bar := m.styledProgressBar(barW, m.position, dur)
 		timeText := track.FormatDuration(m.position) + " / " + track.FormatDuration(dur)
-		lines = append(lines, "", " "+bar+"  "+m.theme.Dim.Render(timeText))
+		lines = append(lines, "", centerLine(bar, w), centerLine(m.theme.Dim.Render(timeText), w))
 	}
 
-	if np.Query != "" {
-		lines = append(lines, m.theme.Dim.Render(" Source: "+truncate(np.Query, maxInt(1, w-10))))
-	}
-	if m.queueState.Index >= 0 && m.queueState.Index < len(m.queueState.Items) {
-		lines = append(lines, m.theme.Dim.Render(fmt.Sprintf(" Queue position: %d / %d",
-			m.queueState.Index+1, len(m.queueState.Items))))
-	}
-
+	// The single visualization for this track.
+	vizStyle := m.cfg.Visualizer
 	if m.videoFeelActive() {
 		lines = append(lines, "")
-		lines = append(lines, m.renderVHSFrame(w)...)
-	} else if m.cfg.Visualizer != "off" {
-		lines = append(lines, "", m.theme.Dim.Render(" Visualizer ("+m.cfg.Visualizer+")"))
-		cols := minInt(32, maxInt(8, w-4))
-		lines = append(lines, m.bigVisualizerLines(cols, 3)...)
+		vhs := m.renderVHSFrame(w, vizStyle, active)
+		for _, l := range vhs {
+			lines = append(lines, centerLine(l, w))
+		}
+	} else if vizStyle != "off" {
+		cols := w - 4
+		if cols > 48 {
+			cols = 48
+		}
+		if cols < 8 {
+			cols = 8
+		}
+		rows := 4
+		if h < 20 || w < 44 {
+			rows = 3
+		}
+		vizLines := m.renderVisualizerLines(vizStyle, cols, rows, m.animFrame, active)
+		if len(vizLines) > 0 {
+			lines = append(lines, "")
+			for _, l := range vizLines {
+				lines = append(lines, centerLine(l, w))
+			}
+		}
 	}
 
-	lines = append(lines, "",
-		m.theme.Dim.Render(truncate("space pause · s stop · n/p next/prev · [ ] seek · l like · P playlist · t theme · v visuals · m repeat · z shuffle · 6 lyrics · 7 setup", maxInt(1, w-1))),
-	)
-	return lines
+	if np.Query != "" && h >= 16 {
+		srcMax := w - 6
+		if srcMax > 64 {
+			srcMax = 64
+		}
+		if srcMax > 8 {
+			lines = append(lines, "", centerLine(m.theme.Dim.Render(truncate("♪ "+np.Query, srcMax)), w))
+		}
+	}
+	return centerVertically(lines, h)
 }
+
+// centerVertically adds a little top breathing room so the big player sits
+// balanced instead of hugging the tab bar.
+func centerVertically(lines []string, h int) []string {
+	extra := h - len(lines)
+	if extra <= 0 {
+		return lines
+	}
+	topPad := extra / 3
+	if topPad <= 0 {
+		return lines
+	}
+	out := make([]string, 0, len(lines)+topPad)
+	for i := 0; i < topPad; i++ {
+		out = append(out, "")
+	}
+	out = append(out, lines...)
+	return out
+}
+
+// --- Search view -----------------------------------------------------------
 
 func (m *Model) viewSearch(w, h int) []string {
 	lines := make([]string, 0, h)
@@ -921,15 +1028,8 @@ func (m *Model) viewSearch(w, h int) []string {
 		}
 		lines = append(lines, m.theme.Accent.Render("Search ")+m.theme.Now.Render(truncate(q, maxInt(1, w-14)))+m.theme.Dim.Render("  / to edit"))
 	}
-	sourceLine := m.theme.Amber.Render("Source: "+resolver.SourceLabel(m.searchSource)) +
-		m.theme.Dim.Render("  (S / ctrl+s to cycle)")
+	sourceLine := m.theme.Amber.Render("Source: " + resolver.SourceLabel(m.searchSource))
 	lines = append(lines, truncate(sourceLine, maxInt(1, w-1)))
-
-	hint := "type query · enter to search · ctrl+s switches source"
-	if !m.searchInputFocused {
-		hint = "↑/↓ select · enter play · a add to queue · l like · P add to playlist · S switch source"
-	}
-	lines = append(lines, m.theme.Dim.Render(truncate(hint, maxInt(1, w-1))))
 
 	if m.searching {
 		lines = append(lines, "", m.theme.Amber.Render("Searching "+resolver.SourceLabel(m.searchSource)+"…"))
@@ -962,6 +1062,8 @@ func (m *Model) viewSearch(w, h int) []string {
 	return lines
 }
 
+// --- Queue view ------------------------------------------------------------
+
 func (m *Model) viewQueue(w, h int) []string {
 	lines := make([]string, 0, h)
 	title := fmt.Sprintf("Queue · %d track", len(m.queueState.Items))
@@ -981,8 +1083,6 @@ func (m *Model) viewQueue(w, h int) []string {
 		)
 		return lines
 	}
-	lines = append(lines, m.theme.Dim.Render("↑/↓ select · enter play · d remove · c clear · l like · P playlist"))
-
 	rows := h - len(lines)
 	if rows <= 0 {
 		return lines
@@ -998,6 +1098,8 @@ func (m *Model) viewQueue(w, h int) []string {
 	}
 	return lines
 }
+
+// --- History view ----------------------------------------------------------
 
 func (m *Model) viewHistory(w, h int) []string {
 	lines := make([]string, 0, h)
@@ -1024,6 +1126,8 @@ func (m *Model) viewHistory(w, h int) []string {
 	return lines
 }
 
+// --- Lyrics view -----------------------------------------------------------
+
 func (m *Model) viewLyrics(w, h int) []string {
 	lines := []string{}
 	title := "LYRICS"
@@ -1043,12 +1147,11 @@ func (m *Model) viewLyrics(w, h int) []string {
 	if m.lyricsErr != "" {
 		lines = append(lines, "",
 			m.theme.Pink.Render(truncate("Lyrics unavailable: "+m.lyricsErr, maxInt(1, w-1))),
-			m.theme.Dim.Render("Press r to retry."),
 		)
 		return lines
 	}
 	if m.lyricsResult == nil {
-		lines = append(lines, "", m.theme.Dim.Render("Press r to fetch lyrics."))
+		lines = append(lines, "", m.theme.Dim.Render("No lyrics loaded."))
 		return lines
 	}
 
@@ -1152,25 +1255,54 @@ func plainLyricLines(res lyrics.Result) []string {
 	return out
 }
 
-// --- Settings dashboard ----------------------------------------------------
+// --- Setup dashboard -------------------------------------------------------
 
 func (m *Model) viewSettings(w, h int) []string {
 	lines := []string{
 		m.theme.Accent.Render("SETUP DASHBOARD"),
-		m.theme.Dim.Render("Changes save to config.json immediately (juke config get/set for CLI)."),
+		m.theme.Dim.Render("Changes save to config.json immediately."),
 	}
 
-	previewH := 5
-	rowsAvail := h - len(lines)
-	listRows := rowsAvail - previewH
-	if listRows < 4 {
-		listRows = rowsAvail
-		previewH = 0
+	// Preview block: spinning glyph, chosen visualizer and palette swatches.
+	previewCols := minInt(34, maxInt(8, w-8))
+	var preview []string
+	preview = append(preview, "", m.theme.Dim.Render("Preview"))
+	preview = append(preview, " "+m.theme.Amber.Render(m.previewSpinnerGlyph())+"  "+m.theme.Now.Render("juke preview"))
+	if m.cfg.Visualizer == "off" {
+		preview = append(preview, " "+m.theme.Dim.Render("visualizer off"))
+	} else {
+		for _, vl := range m.renderVisualizerLines(m.cfg.Visualizer, previewCols, 3, m.tickCount, true) {
+			preview = append(preview, " "+vl)
+		}
+	}
+	swatches := ""
+	if len(m.theme.Colors) > 0 {
+		names := []string{"accent", "green", "amber", "pink"}
+		for i, c := range m.theme.Colors {
+			label := " " + names[i%len(names)] + " "
+			swatches += lipgloss.NewStyle().Bold(true).
+				Foreground(lipgloss.Color("#000000")).
+				Background(c).
+				Render(label)
+		}
+	} else {
+		swatches = m.theme.Dim.Render("monochrome theme")
+	}
+	preview = append(preview, " "+truncate(swatches, maxInt(1, w-2)))
+
+	if len(preview) > h-len(lines)-4 {
+		preview = nil
+	}
+
+	listRows := h - len(lines)
+	if preview != nil {
+		listRows -= len(preview)
 	}
 	if listRows < 1 {
-		return lines
+		listRows = 1
 	}
-	start, end := listWindow(m.settingsCursor, settingsCount, listRows)
+
+	rowW := maxInt(4, w)
 	labelW := 18
 	if w < 44 {
 		labelW = 12
@@ -1179,35 +1311,20 @@ func (m *Model) viewSettings(w, h int) []string {
 	if valW < 6 {
 		valW = 6
 	}
+
+	start, end := listWindow(m.settingsCursor, settingsCount, listRows)
 	for i := start; i < end; i++ {
 		label := settingLabels[i]
 		value := m.settingValue(i)
 		plain := fmt.Sprintf("  %s  %s", padRight(label, labelW), padRight(truncate(value, valW), valW))
-		plain = padRight(truncate(plain, w), w)
+		plain = padRight(truncate(plain, rowW), rowW)
 		if i == m.settingsCursor {
 			lines = append(lines, m.theme.Selected.Render("▸"+plain[1:]))
 		} else {
 			lines = append(lines, plain)
 		}
 	}
-
-	if previewH > 0 && len(lines) < h {
-		lines = append(lines, "", m.theme.Dim.Render("Preview"))
-		// Animated spinner + equalizer + palette swatches even while idle.
-		glyph := m.previewSpinnerGlyph()
-		bars := m.compactBars(m.visualizerLevelsFor(m.tickCount, minInt(24, maxInt(8, w-16)), true), false)
-		lines = append(lines, " "+m.theme.Amber.Render(glyph)+"  "+bars)
-		swatches := ""
-		if len(m.theme.Colors) > 0 {
-			for i, c := range m.theme.Colors {
-				label := " " + []string{"accent", "green", "amber", "pink"}[i%4] + " "
-				swatches += lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#000000")).Background(c).Render(label)
-			}
-		} else {
-			swatches = m.theme.Dim.Render("monochrome theme")
-		}
-		lines = append(lines, " "+truncate(swatches, maxInt(1, w-2)))
-	}
+	lines = append(lines, preview...)
 	return lines
 }
 
@@ -1302,7 +1419,7 @@ func (m *Model) modalBox(w int) string {
 	return boxStyle.Render(strings.Join(lines, "\n"))
 }
 
-// --- Track/row rendering ---------------------------------------------------
+// --- Track / row rendering -------------------------------------------------
 
 func (m *Model) renderHistoryRow(index int, e history.Entry, selected bool, width int) string {
 	prefix := "  "
@@ -1370,6 +1487,8 @@ func (m *Model) renderTrackRow(index int, trk track.Track, selected bool, marker
 	return row
 }
 
+// --- Library view ----------------------------------------------------------
+
 func collectionIcon(c collection) string {
 	switch {
 	case c.liked:
@@ -1385,8 +1504,6 @@ func (m *Model) viewLibrary(w, h int) []string {
 	if len(m.libraryCollections) == 0 {
 		return []string{m.theme.Accent.Render("Library"), "", m.theme.Dim.Render("No collections available.")}
 	}
-
-	// Very narrow terminals fall back to a single focused pane.
 	if w < 32 {
 		return m.viewLibrarySinglePane(w, h)
 	}
@@ -1410,8 +1527,7 @@ func (m *Model) viewLibrary(w, h int) []string {
 	m.clampListCursor(&m.libraryCollectionIdx, len(m.libraryCollections))
 	col := m.libraryCollections[m.libraryCollectionIdx]
 
-	leftHeaderPlain := "Collections"
-	leftHeader := padRight(leftHeaderPlain, leftW)
+	leftHeader := padRight("Collections", leftW)
 	if m.libraryPane == 0 {
 		leftHeader = m.theme.Accent.Render(leftHeader)
 	} else {
@@ -1474,7 +1590,7 @@ func (m *Model) viewLibrarySinglePane(w, h int) []string {
 	col := m.libraryCollections[m.libraryCollectionIdx]
 	lines := []string{}
 	if m.libraryPane == 0 {
-		lines = append(lines, m.theme.Accent.Render(truncate("Collections (tab for tracks)", maxInt(1, w-1))))
+		lines = append(lines, m.theme.Accent.Render(truncate("Collections", maxInt(1, w-1))))
 		rows := h - len(lines)
 		start, end := listWindow(m.libraryCollectionIdx, len(m.libraryCollections), rows)
 		for i := start; i < end; i++ {
@@ -1490,7 +1606,7 @@ func (m *Model) viewLibrarySinglePane(w, h int) []string {
 		return lines
 	}
 
-	lines = append(lines, m.theme.Accent.Render(truncate(fmt.Sprintf("%s (tab for collections)", col.name), maxInt(1, w-1))))
+	lines = append(lines, m.theme.Accent.Render(truncate(col.name, maxInt(1, w-1))))
 	if len(m.libraryTracks) == 0 {
 		return append(lines, m.theme.Dim.Render("  (empty)"))
 	}
@@ -1500,6 +1616,21 @@ func (m *Model) viewLibrarySinglePane(w, h int) []string {
 		lines = append(lines, m.renderTrackRow(i, m.libraryTracks[i], i == m.libraryTrackCursor, "", w))
 	}
 	return lines
+}
+
+// --- Misc ------------------------------------------------------------------
+
+func (m *Model) isLiked(trk track.Track) bool {
+	key := trk.Identity()
+	if key == "" {
+		return false
+	}
+	for i := range m.liked {
+		if m.liked[i].Identity() == key {
+			return true
+		}
+	}
+	return false
 }
 
 func formatAgo(t time.Time) string {
