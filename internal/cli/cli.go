@@ -130,11 +130,14 @@ func extractSourceFlag(args []string) (source string, rest []string, err error) 
 
 func cmdPlay(args []string) int {
 	watch := false
+	audioOnly := false
 	cleanArgs := make([]string, 0, len(args))
 	for _, a := range args {
 		switch a {
 		case "--watch", "--video":
 			watch = true
+		case "--audio":
+			audioOnly = true
 		default:
 			cleanArgs = append(cleanArgs, a)
 		}
@@ -145,20 +148,23 @@ func cmdPlay(args []string) int {
 		return 1
 	}
 	if len(filtered) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke play [--source auto|youtube-music|youtube|soundcloud] [--watch] <query or URL> | --playlist <name> | --liked")
+		fmt.Fprintln(os.Stderr, "Usage: juke play [--source auto|youtube-music|youtube|soundcloud] [--watch|--audio] <query or URL> | --playlist <name> | --liked")
 		return 1
 	}
-	if watch {
-		if strings.HasPrefix(filtered[0], "-") {
-			fmt.Fprintln(os.Stderr, "Play error: --watch cannot be combined with playlist options")
-			return 1
-		}
+	// Playing with source=youtube shows the actual video (falling back from
+	// terminal tct to an mpv window). --audio forces background audio playback.
+	wantsVideo := watch || (source == "youtube" && !audioOnly)
+	if wantsVideo && !strings.HasPrefix(filtered[0], "-") {
 		watchArgs := make([]string, 0, len(filtered)+2)
 		if source != "" {
 			watchArgs = append(watchArgs, "--source", source)
 		}
 		watchArgs = append(watchArgs, filtered...)
 		return cmdWatch(watchArgs)
+	}
+	if watch && strings.HasPrefix(filtered[0], "-") {
+		fmt.Fprintln(os.Stderr, "Play error: --watch cannot be combined with playlist options")
+		return 1
 	}
 
 	mgr := playback.New()
@@ -1171,7 +1177,8 @@ func cmdDownload(args []string) int {
 // vo) to open a normal video window instead. The background audio mpv used for
 // streaming is reset first so two players never output audio at once.
 func cmdWatch(args []string) int {
-	vo := "tct"
+	vo := ""
+	voSet := false
 	source := ""
 	var queryParts []string
 	for i := 0; i < len(args); i++ {
@@ -1183,9 +1190,11 @@ func cmdWatch(args []string) int {
 				return 1
 			}
 			vo = args[i+1]
+			voSet = true
 			i++
 		case strings.HasPrefix(a, "--vo="):
 			vo = strings.TrimPrefix(a, "--vo=")
+			voSet = true
 		case a == "--source" || a == "-s":
 			if i+1 >= len(args) {
 				fmt.Fprintln(os.Stderr, "Watch error: --source requires a value")
@@ -1251,18 +1260,31 @@ func cmdWatch(args []string) int {
 	mgr := playback.New()
 	mgr.Reset()
 
+	if !voSet {
+		vo = config.Load().VideoOutput
+	}
+	sequence := player.VideoOutputSequence(vo)
+
 	if resolved.Artist != "" {
-		fmt.Printf("Playing video in terminal (%s): %s — %s\n", vo, resolved.Title, resolved.Artist)
+		fmt.Printf("Playing video (%s): %s — %s\n", strings.Join(sequence, " → "), resolved.Title, resolved.Artist)
 	} else {
-		fmt.Printf("Playing video in terminal (%s): %s\n", vo, resolved.Title)
+		fmt.Printf("Playing video (%s): %s\n", strings.Join(sequence, " → "), resolved.Title)
 	}
 
-	mpvArgs := player.TerminalVideoArgs(resolved.StreamURL, resolved.HTTPHeaders, vo)
-	cmd := exec.Command("mpv", mpvArgs...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	for i, voName := range sequence {
+		mpvArgs := player.TerminalVideoArgsWithAudio(resolved.StreamURL, resolved.HTTPHeaders, resolved.AudioURL, resolved.AudioHTTPHeaders, voName)
+		cmd := exec.Command("mpv", mpvArgs...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		err := cmd.Run()
+		if err == nil {
+			return 0
+		}
+		if i < len(sequence)-1 {
+			fmt.Fprintf(os.Stderr, "Video output %q failed (%v); trying %q...\n", voName, err, sequence[i+1])
+			continue
+		}
 		fmt.Fprintf(os.Stderr, "Video playback error: %v\n", err)
 		return 1
 	}
@@ -1393,7 +1415,7 @@ func printUsage() {
 
 Usage:
   juke [tui]                                      Interactive Quick-Access TUI
-  juke play [--source <src>] [--watch] <query>    Resolve fresh stream and play (--watch video)
+  juke play [--source <src>] [--watch|--audio] <q> Play stream or actual video with --source youtube
   juke play --playlist <name>                     Play a local playlist (or "Liked")
   juke play --liked                               Play the Liked list
   juke pause | stop | status | reset              Playback controls
@@ -1422,7 +1444,7 @@ Usage:
   juke search [--source <src>] <query>            Search YT Music, YouTube or SoundCloud
   juke lyrics [query or URL]                      Fetch lyrics (LRCLIB) for current/query
   juke download [--dir D] [--format F] <query>    Save audio locally with yt-dlp
-  juke watch [--source <src>] [--vo=tct] <query>  Play real video in terminal (mpv tct)
+  juke watch [--source <src>] [--vo=auto|tct|gpu] <q> Play real video (tct, falls back to window)
   juke config [show|get|set|reset|path]           Themes, visualizer, spinner, sources
   juke help                                       Show this help
 
