@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -76,6 +77,8 @@ func Run(args []string) int {
 		return cmdLyrics(rest)
 	case "download":
 		return cmdDownload(rest)
+	case "watch", "video":
+		return cmdWatch(rest)
 	case "config":
 		return cmdConfig(rest)
 	case "help", "-h", "--help":
@@ -202,15 +205,30 @@ func cmdQueue(args []string) int {
 			return 1
 		}
 		query := strings.Join(filtered, " ")
-		fmt.Printf("Resolving metadata for %q...\n", query)
-		mgr := playback.New()
-		if source != "" {
-			mgr.Source = source
-		}
-		trk, err := mgr.ResolveMetadata(context.Background(), query)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
-			return 1
+		var trk track.Track
+		if query == "--current" || query == "--now" {
+			st, err := queue.Load()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+				return 1
+			}
+			if st.NowPlaying == nil {
+				fmt.Fprintln(os.Stderr, "Queue error: nothing is playing")
+				return 1
+			}
+			trk = *st.NowPlaying
+		} else {
+			fmt.Printf("Resolving metadata for %q...\n", query)
+			mgr := playback.New()
+			if source != "" {
+				mgr.Source = source
+			}
+			resolved, err := mgr.ResolveMetadata(context.Background(), query)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+				return 1
+			}
+			trk = resolved
 		}
 		pos, err := queue.Add(trk)
 		if err != nil {
@@ -782,12 +800,27 @@ func cmdPlaylist(args []string) int {
 		}
 		name := rest[0]
 		query := strings.Join(rest[1:], " ")
-		fmt.Printf("Resolving metadata for %q...\n", query)
-		mgr := playback.New()
-		trk, err := mgr.ResolveMetadata(context.Background(), query)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
-			return 1
+		var trk track.Track
+		if query == "--current" || query == "--now" {
+			st, err := queue.Load()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+				return 1
+			}
+			if st.NowPlaying == nil {
+				fmt.Fprintln(os.Stderr, "Playlist error: nothing is playing")
+				return 1
+			}
+			trk = *st.NowPlaying
+		} else {
+			fmt.Printf("Resolving metadata for %q...\n", query)
+			mgr := playback.New()
+			resolved, err := mgr.ResolveMetadata(context.Background(), query)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+				return 1
+			}
+			trk = resolved
 		}
 		if strings.EqualFold(name, playlist.LikedName) {
 			added, err := playlist.Like(trk)
@@ -1109,6 +1142,88 @@ func cmdDownload(args []string) int {
 	return 0
 }
 
+// --- terminal video (juke watch) -------------------------------------------
+
+// cmdWatch resolves a real video stream (YouTube by default) and plays it in
+// the terminal through mpv's tct video output. Pass --vo=gpu (or another mpv
+// vo) to open a normal video window instead. The background audio mpv used for
+// streaming is reset first so two players never output audio at once.
+func cmdWatch(args []string) int {
+	vo := "tct"
+	var queryParts []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--vo":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Watch error: --vo requires a value")
+				return 1
+			}
+			vo = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--vo="):
+			vo = strings.TrimPrefix(a, "--vo=")
+		default:
+			queryParts = append(queryParts, a)
+		}
+	}
+	if len(queryParts) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke watch [--vo=tct|gpu|...] <YouTube query or video URL>")
+		return 1
+	}
+	query := strings.Join(queryParts, " ")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	var (
+		resolved track.Track
+		lastErr  error
+	)
+	for _, clientProfile := range resolver.DefaultPlayerClients {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 12*time.Second)
+		trk, err := resolver.ResolveVideoWithClient(attemptCtx, query, clientProfile)
+		attemptCancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if strings.TrimSpace(trk.StreamURL) == "" {
+			continue
+		}
+		resolved = trk
+		lastErr = nil
+		break
+	}
+	if resolved.StreamURL == "" {
+		if lastErr == nil {
+			lastErr = errors.New("no playable video stream found")
+		}
+		fmt.Fprintf(os.Stderr, "Video error: %v\n", lastErr)
+		return 1
+	}
+
+	// Stop the background named-pipe mpv before launching foreground video.
+	mgr := playback.New()
+	mgr.Reset()
+
+	if resolved.Artist != "" {
+		fmt.Printf("Playing video in terminal (%s): %s — %s\n", vo, resolved.Title, resolved.Artist)
+	} else {
+		fmt.Printf("Playing video in terminal (%s): %s\n", vo, resolved.Title)
+	}
+
+	mpvArgs := player.TerminalVideoArgs(resolved.StreamURL, resolved.HTTPHeaders, vo)
+	cmd := exec.Command("mpv", mpvArgs...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Video playback error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 // --- config / customization ------------------------------------------------
 
 func cmdConfig(args []string) int {
@@ -1262,6 +1377,7 @@ Usage:
   juke search [--source <src>] <query>            Search YT Music, YouTube or SoundCloud
   juke lyrics [query or URL]                      Fetch lyrics (LRCLIB) for current/query
   juke download [--dir D] [--format F] <query>    Save audio locally with yt-dlp
+  juke watch [--vo=tct] <query or video URL>      Play real video in terminal (mpv tct)
   juke config [show|get|set|reset|path]           Themes, visualizer, spinner, sources
   juke help                                       Show this help
 
