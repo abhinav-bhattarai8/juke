@@ -11,9 +11,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"juke/internal/config"
 	"juke/internal/history"
 	"juke/internal/player"
 	"juke/internal/playlist"
@@ -33,11 +37,38 @@ const (
 // Manager ties together the mpv IPC client, resolver and local stores.
 type Manager struct {
 	Player *player.Client
+	// Source is the default discovery/playback source for plain search
+	// queries ("auto", "youtube-music", "youtube", "soundcloud").
+	Source string
+	// Repeat controls queue wrap/repeat behavior: "off", "all", or "one".
+	Repeat string
+	// Shuffle makes next-track selection pick a random other queue item.
+	Shuffle bool
 }
 
-// New returns a Manager using the default user-scoped mpv named pipe.
+// New returns a Manager using the default user-scoped mpv named pipe and the
+// configured default source/playback options.
 func New() *Manager {
-	return &Manager{Player: player.New(player.DefaultPipeName())}
+	cfg := config.Load()
+	source := resolver.NormalizeSource(cfg.DefaultSource)
+	if !resolver.ValidSource(source) {
+		source = "auto"
+	}
+	return &Manager{
+		Player:  player.New(player.DefaultPipeName()),
+		Source:  source,
+		Repeat:  cfg.Repeat,
+		Shuffle: cfg.Shuffle,
+	}
+}
+
+// isLocalFile reports whether path exists and is a regular file.
+func isLocalFile(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // withDefaultTimeout adds PlayTimeout when the caller did not already set a
@@ -57,35 +88,67 @@ func (m *Manager) ResolveAndPlay(ctx context.Context, query string) (track.Track
 		return track.Track{}, errors.New("search query cannot be empty")
 	}
 
+	// Downloaded/local audio files play directly through mpv without yt-dlp.
+	if isLocalFile(q) {
+		abs := q
+		if a, err := filepath.Abs(q); err == nil {
+			abs = a
+		}
+		if playErr := m.Player.PlayURL(abs, nil); playErr != nil {
+			return track.Track{}, playErr
+		}
+		base := filepath.Base(abs)
+		title := strings.TrimSuffix(base, filepath.Ext(base))
+		return track.Track{Title: title, Query: abs}, nil
+	}
+
+	source := resolver.NormalizeSource(m.Source)
+	if !resolver.ValidSource(source) {
+		source = "auto"
+	}
+	isURL := looksLikeURL(q)
+
 	var (
 		played  track.Track
 		lastErr error
 	)
 	triedURLs := make(map[string]bool)
 
-	for _, clientProfile := range resolver.DefaultPlayerClients {
+	tryProfile := func(profile, src string) bool {
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, AttemptTimeout)
-		resolved, err := resolver.ResolveWithClient(attemptCtx, q, clientProfile)
+		resolved, err := resolver.ResolveWithClientSource(attemptCtx, q, profile, src)
 		attemptCancel()
 		if err != nil {
 			lastErr = err
-			continue
+			return false
 		}
 		if resolved.StreamURL == "" || triedURLs[resolved.StreamURL] {
-			continue
+			return false
 		}
 		triedURLs[resolved.StreamURL] = true
 
 		if playErr := m.Player.PlayURL(resolved.StreamURL, resolved.HTTPHeaders); playErr != nil {
 			lastErr = playErr
-			continue
+			return false
 		}
-
 		played = resolved
 		lastErr = nil
-		break
+		return true
 	}
-	if lastErr != nil {
+
+	for _, clientProfile := range resolver.DefaultPlayerClients {
+		if tryProfile(clientProfile, source) {
+			break
+		}
+	}
+
+	// Auto source fallback: if YouTube search resolution failed for a plain
+	// query, try SoundCloud before giving up.
+	if played.StreamURL == "" && source == "auto" && !isURL && ctx.Err() == nil {
+		tryProfile(resolver.DefaultPlayerClients[0], "soundcloud")
+	}
+
+	if lastErr != nil && played.StreamURL == "" {
 		return track.Track{}, lastErr
 	}
 	if played.StreamURL == "" {
@@ -95,6 +158,11 @@ func (m *Manager) ResolveAndPlay(ctx context.Context, query string) (track.Track
 		played.Query = q
 	}
 	return played, nil
+}
+
+func looksLikeURL(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 // PlayQuery resolves and plays an immediate search query or URL, records it in
@@ -133,7 +201,7 @@ func (m *Manager) PlayStored(ctx context.Context, trk track.Track) (track.Track,
 
 	resolved, err := m.ResolveAndPlay(ctx, target)
 	usedFallback := false
-	if err != nil && fallback != "" && !strings.EqualFold(fallback, target) {
+	if err != nil && !isLocalFile(target) && fallback != "" && !strings.EqualFold(fallback, target) {
 		// A stored URL may have been removed; fall back to a metadata search.
 		if alt, altErr := m.ResolveAndPlay(ctx, fallback); altErr == nil {
 			resolved, err = alt, nil
@@ -191,6 +259,18 @@ func (m *Manager) ResolveMetadata(ctx context.Context, query string) (track.Trac
 		return track.Track{}, errors.New("search query cannot be empty")
 	}
 
+	if isLocalFile(q) {
+		abs := q
+		if a, err := filepath.Abs(q); err == nil {
+			abs = a
+		}
+		base := filepath.Base(abs)
+		return track.Track{
+			Title: strings.TrimSuffix(base, filepath.Ext(base)),
+			Query: abs,
+		}, nil
+	}
+
 	lower := strings.ToLower(q)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		var lastErr error
@@ -209,7 +289,11 @@ func (m *Manager) ResolveMetadata(ctx context.Context, query string) (track.Trac
 		return track.Track{}, lastErr
 	}
 
-	results, err := resolver.SearchMusic(ctx, q, 1)
+	source := resolver.NormalizeSource(m.Source)
+	if !resolver.ValidSource(source) {
+		source = "auto"
+	}
+	results, err := resolver.SearchWithSource(ctx, q, source, 1)
 	if err != nil {
 		return track.Track{}, err
 	}
@@ -231,12 +315,28 @@ func (m *Manager) PlayNext(ctx context.Context) (track.Track, error) {
 	if len(st.Items) == 0 {
 		return track.Track{}, queue.ErrQueueEmpty
 	}
-	nextIdx := st.Index + 1
-	if st.Index < 0 {
-		nextIdx = 0
+	repeat := strings.ToLower(strings.TrimSpace(m.Repeat))
+	if repeat == "" {
+		repeat = config.Load().Repeat
 	}
-	if nextIdx >= len(st.Items) {
-		return track.Track{}, queue.ErrEndOfQueue
+	var nextIdx int
+	if m.Shuffle && len(st.Items) > 1 {
+		nextIdx = rand.Intn(len(st.Items))
+		if st.Index >= 0 && nextIdx == st.Index {
+			nextIdx = (nextIdx + 1) % len(st.Items)
+		}
+	} else {
+		nextIdx = st.Index + 1
+		if st.Index < 0 {
+			nextIdx = 0
+		}
+		if nextIdx >= len(st.Items) {
+			if repeat == "all" {
+				nextIdx = 0
+			} else {
+				return track.Track{}, queue.ErrEndOfQueue
+			}
+		}
 	}
 
 	played, err := m.PlayStored(ctx, st.Items[nextIdx])
@@ -319,6 +419,28 @@ func (m *Manager) PlayList(ctx context.Context, name string, start int) (track.T
 		return track.Track{}, fmt.Errorf("track index %d out of range (1-%d)", start+1, len(tracks))
 	}
 
+	played, err := m.PlayStored(ctx, tracks[start])
+	if err != nil {
+		return track.Track{}, err
+	}
+	if err := queue.Replace(tracks, start, played); err != nil {
+		return played, fmt.Errorf("played, but failed to update queue state: %w", err)
+	}
+	return played, nil
+}
+
+// PlayTracks replaces the queue with tracks (for example the TUI's local
+// Downloads collection) and starts the entry at start (0-based).
+func (m *Manager) PlayTracks(ctx context.Context, tracks []track.Track, start int) (track.Track, error) {
+	ctx, cancel := withDefaultTimeout(ctx)
+	defer cancel()
+
+	if len(tracks) == 0 {
+		return track.Track{}, errors.New("no tracks to play")
+	}
+	if start < 0 || start >= len(tracks) {
+		return track.Track{}, fmt.Errorf("track index %d out of range (1-%d)", start+1, len(tracks))
+	}
 	played, err := m.PlayStored(ctx, tracks[start])
 	if err != nil {
 		return track.Track{}, err
