@@ -66,7 +66,7 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 | `d` | Remove selected queue item |
 | `c` | Clear queue (Queue view) or history (History view) |
 | `N` | New playlist (Library collections pane) |
-| `x` | Delete selected user playlist (with confirm) |
+| `x` | In Library: delete selected user playlist (collections pane) or remove selected track from a playlist/Liked (tracks pane) |
 | `P` | Add selected/current track to Liked, a playlist, or a new playlist |
 | `l` | Toggle like on selected track or current track |
 | `D` | Download selected/current track into the configured folder |
@@ -104,6 +104,7 @@ juke playlist add "Road Trip" "some song"
 juke playlist add "Road Trip" --current     # save the currently playing streamed track
 juke playlist show "Road Trip"
 juke playlist remove "Road Trip" 2          # 1-based index or text match
+juke playlist remove Liked 1                # remove a track from Liked (or: juke unlike 1)
 juke playlist import "Road Trip" "https://music.youtube.com/playlist?list=..."  # public playlist metadata via yt-dlp
 juke playlist delete "Road Trip"
 juke play --playlist "Road Trip"
