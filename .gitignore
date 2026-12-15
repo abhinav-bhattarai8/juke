@@ -1,0 +1,25 @@
+# Compiled binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/juke
+
+# Test binary & coverage
+*.test
+*.out
+
+# Go workspace file
+go.work
+go.work.sum
+
+# Environment & local secrets
+.env
+*.local
+
+# IDE / OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
