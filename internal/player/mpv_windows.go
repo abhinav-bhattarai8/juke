@@ -541,6 +541,64 @@ func (c *Client) IsPaused() (bool, error) {
 	return paused, nil
 }
 
+// TerminalVideoArgs builds mpv arguments for foreground terminal video
+// playback (mpv's tct true-color terminal output by default). The stream URL
+// and the same filtered HTTP headers used by the audio player are included so
+// googlevideo URLs behave consistently.
+func TerminalVideoArgs(streamURL string, headers map[string]string, vo string) []string {
+	if strings.TrimSpace(vo) == "" {
+		vo = "tct"
+	}
+	args := []string{
+		"--no-config",
+		"--ytdl=no",
+		"--vo=" + vo,
+		"--force-window=yes",
+		"--input-terminal=yes",
+		"--really-quiet",
+	}
+
+	ua := ""
+	fields := make([]string, 0, len(headers))
+	for k, v := range headers {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" || v == "" {
+			continue
+		}
+		if strings.EqualFold(k, "User-Agent") {
+			ua = v
+			continue
+		}
+		if strings.EqualFold(k, "Host") ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Connection") ||
+			strings.EqualFold(k, "Accept-Encoding") {
+			continue
+		}
+		fields = append(fields, k+": "+v)
+	}
+	sort.Strings(fields)
+
+	if ua != "" {
+		args = append(args, "--user-agent="+ua)
+	}
+	if len(fields) > 0 {
+		escaped := make([]string, len(fields))
+		for i, field := range fields {
+			escaped[i] = escapeMpvListValue(field)
+		}
+		args = append(args, "--http-header-fields="+strings.Join(escaped, ","))
+	}
+	return append(args, streamURL)
+}
+
+func escapeMpvListValue(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, ",", `\,`)
+	return s
+}
+
 func (c *Client) Quit() error {
 	conn, err := c.dialOnce()
 	if err != nil {
