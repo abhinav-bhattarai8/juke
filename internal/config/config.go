@@ -21,7 +21,7 @@ var (
 	ThemeChoices       = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "mono"}
 	VisualizerChoices  = []string{"bars", "blocks", "wave", "dots", "spectrum", "off"}
 	SpinnerChoices     = []string{"vinyl", "dots", "tape", "off"}
-	VideoOutputChoices = []string{"auto", "tct", "gpu"}
+	VideoOutputChoices = []string{"auto", "gpu"}
 	UiStyleChoices     = []string{"classic", "glass"}
 	BackgroundChoices  = []string{"off", "stars", "rain", "matrix", "aurora", "plasma"}
 	SourceChoices      = []string{"auto", "youtube-music", "youtube", "soundcloud"}

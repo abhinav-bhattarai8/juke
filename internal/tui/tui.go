@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +27,7 @@ import (
 	"juke/internal/queue"
 	"juke/internal/resolver"
 	"juke/internal/track"
+	"juke/internal/video"
 )
 
 // Tabs shown in the top bar.
@@ -124,13 +124,30 @@ type lyricsDoneMsg struct {
 }
 
 type videoReadyMsg struct {
-	argSets [][]string
+	videoURL     string
+	videoHeaders map[string]string
+	audioURL     string
+	audioHeaders map[string]string
+	title        string
+	err          error
+}
+
+type videoStartedMsg struct {
+	session *video.Session
+	title   string
 	err     error
 }
 
-type videoDoneMsg struct {
-	err       error
-	remaining [][]string
+type videoStatusMsg struct {
+	state    player.State
+	position time.Duration
+	duration time.Duration
+	exited   bool
+}
+
+type videoActionMsg struct {
+	notice string
+	err    error
 }
 
 // collection is a virtual library row: Liked, a user playlist or Downloads.
@@ -203,6 +220,13 @@ type Model struct {
 	// Settings dashboard.
 	settingsCursor int
 
+	// Managed mpv video session (TUI stays alive while the video window plays).
+	video      *video.Session
+	videoTitle string
+	videoState player.State
+	videoPos   time.Duration
+	videoDur   time.Duration
+
 	// Modal overlay.
 	modal       int
 	modalInput  textinput.Model
@@ -218,6 +242,7 @@ func Run() error {
 	m := newModel()
 	program := tea.NewProgram(m, tea.WithAltScreen())
 	_, err := program.Run()
+	m.stopVideo()
 	return err
 }
 
@@ -313,11 +338,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds := []tea.Cmd{tickCmd()}
 		if m.tickCount%statusEveryTicks == 0 {
-			cmds = append(cmds, fetchStatusCmd(m.mgr))
+			if m.video != nil {
+				cmds = append(cmds, fetchVideoStatusCmd(m.video))
+			} else {
+				cmds = append(cmds, fetchStatusCmd(m.mgr))
+			}
 		}
 		return m, tea.Batch(cmds...)
 
 	case statusMsg:
+		if m.video != nil {
+			return m, nil
+		}
 		wasActive := m.state == player.StatePlaying || m.state == player.StatePaused
 		nowIdle := msg.state == player.StateIdle
 		m.state = msg.state
@@ -406,32 +438,66 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setNotice("Video failed: " + msg.err.Error())
 			return m, nil
 		}
-		if len(msg.argSets) == 0 {
-			m.setNotice("Video failed: no output configured")
-			return m, nil
+		// Stop the background audio stream (keep the mpv process/pipe idle and
+		// now-playing metadata intact) before opening the video window.
+		if st, err := m.mgr.Player.Status(); err == nil && st != player.StateNotRunning {
+			_ = m.mgr.Player.Stop()
 		}
-		// Hand the terminal to foreground mpv for the actual video, then the
-		// TUI resumes on the alt screen when mpv exits.
-		m.mgr.Player.Reset()
-		m.state = player.StateNotRunning
+		m.state = player.StateIdle
 		m.position = 0
 		m.duration = 0
-		return m, m.startVideoExec(msg.argSets)
+		m.busy = true
+		m.busyLabel = "Opening video window"
+		m.setNotice("Opening mpv video window…")
+		prep := msg
+		return m, func() tea.Msg {
+			sess, err := video.Start(prep.videoURL, prep.videoHeaders, prep.audioURL, prep.audioHeaders, prep.title)
+			return videoStartedMsg{session: sess, title: prep.title, err: err}
+		}
 
-	case videoDoneMsg:
-		if msg.err != nil && len(msg.remaining) > 0 {
-			// e.g. terminal tct is unavailable in this console; fall back to a
-			// normal mpv window so the video is still visible.
-			m.setNotice("Video output failed; trying fallback output…")
-			return m, m.startVideoExec(msg.remaining)
-		}
-		m.reloadAll()
+	case videoStartedMsg:
+		m.busy = false
+		m.busyLabel = ""
 		if msg.err != nil {
-			m.setNotice("Video playback error: " + msg.err.Error())
-		} else {
-			m.setNotice("Video finished")
+			m.setNotice("Video failed: " + msg.err.Error())
+			return m, fetchStatusCmd(m.mgr)
 		}
-		return m, fetchStatusCmd(m.mgr)
+		m.video = msg.session
+		m.videoTitle = msg.title
+		m.videoState = player.StatePlaying
+		m.videoPos = 0
+		m.videoDur = 0
+		m.setNotice("Video playing in mpv — press V or Esc to close")
+		return m, nil
+
+	case videoStatusMsg:
+		if m.video == nil {
+			return m, nil
+		}
+		if msg.exited {
+			m.video.Stop()
+			m.video = nil
+			m.videoState = player.StateNotRunning
+			m.videoPos = 0
+			m.videoDur = 0
+			m.state = player.StateIdle
+			m.setNotice("Video ended — back in juke")
+			return m, fetchStatusCmd(m.mgr)
+		}
+		m.videoState = msg.state
+		m.videoPos = msg.position
+		if msg.duration > 0 {
+			m.videoDur = msg.duration
+		}
+		return m, nil
+
+	case videoActionMsg:
+		if msg.err != nil {
+			m.setNotice("Video control failed: " + msg.err.Error())
+		} else if msg.notice != "" {
+			m.setNotice(msg.notice)
+		}
+		return m, nil
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -453,6 +519,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Type == tea.KeyCtrlC {
+		m.stopVideo()
 		return m, tea.Quit
 	}
 	key := msg.String()
@@ -496,6 +563,25 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// While a managed mpv video window is open, keep key handling in the TUI.
+	if m.video != nil {
+		switch key {
+		case "V", "esc", "s":
+			m.stopVideo()
+			m.setNotice("Video closed — back in juke")
+			return m, fetchStatusCmd(m.mgr)
+		case " ":
+			return m, m.videoTogglePause()
+		case "[":
+			return m, m.videoSeek(-5 * time.Second)
+		case "]":
+			return m, m.videoSeek(5 * time.Second)
+		case "q":
+			m.stopVideo()
+			return m, tea.Quit
+		}
+	}
+
 	// Quick-access number keys for tabs 1..7.
 	if len(key) == 1 && key[0] >= '1' && key[0] <= '0'+byte(tabCount) {
 		return m, m.switchTab(int(key[0] - '1'))
@@ -504,6 +590,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Global quick-access keys.
 	switch key {
 	case "q":
+		m.stopVideo()
 		return m, tea.Quit
 	case "/":
 		return m, m.focusSearchInput()
@@ -1504,6 +1591,10 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 		m.setNotice("Busy: " + m.busyLabel)
 		return nil
 	}
+	if m.video != nil {
+		m.setNotice("Video already playing — press V or Esc to close it")
+		return nil
+	}
 	target := strings.TrimSpace(trk.Query)
 	if target == "" {
 		target = strings.TrimSpace(strings.TrimSpace(trk.Title) + " " + strings.TrimSpace(trk.Artist))
@@ -1519,7 +1610,6 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 	m.busy = true
 	m.busyLabel = "Preparing video"
 	m.setNotice("Resolving video stream…")
-	voSequence := player.VideoOutputSequence(m.cfg.VideoOutput)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -1529,11 +1619,17 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 			resolved, err := resolver.ResolveVideoWithClient(attemptCtx, target, profile)
 			attemptCancel()
 			if err == nil && strings.TrimSpace(resolved.StreamURL) != "" {
-				argSets := make([][]string, 0, len(voSequence))
-				for _, vo := range voSequence {
-					argSets = append(argSets, player.TerminalVideoArgsWithAudio(resolved.StreamURL, resolved.HTTPHeaders, resolved.AudioURL, resolved.AudioHTTPHeaders, vo))
+				title := resolved.DisplayName()
+				if title == "(unknown track)" {
+					title = ""
 				}
-				return videoReadyMsg{argSets: argSets}
+				return videoReadyMsg{
+					videoURL:     resolved.StreamURL,
+					videoHeaders: resolved.HTTPHeaders,
+					audioURL:     resolved.AudioURL,
+					audioHeaders: resolved.AudioHTTPHeaders,
+					title:        title,
+				}
 			}
 			if err != nil {
 				lastErr = err
@@ -1546,18 +1642,68 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 	}
 }
 
-// startVideoExec suspends the TUI and runs one mpv video attempt. On failure
-// the next output option (e.g. gpu window after tct) is tried.
-func (m *Model) startVideoExec(argSets [][]string) tea.Cmd {
-	if len(argSets) == 0 {
+// fetchVideoStatusCmd polls the managed video mpv session.
+func fetchVideoStatusCmd(sess *video.Session) tea.Cmd {
+	return func() tea.Msg {
+		if sess == nil || sess.Exited() {
+			return videoStatusMsg{exited: true}
+		}
+		st, err := sess.Client().Status()
+		if err != nil || st == player.StateNotRunning {
+			return videoStatusMsg{exited: true}
+		}
+		var pos, dur time.Duration
+		if st == player.StatePlaying || st == player.StatePaused {
+			pos, dur, _ = sess.Client().Progress()
+		}
+		return videoStatusMsg{state: st, position: pos, duration: dur}
+	}
+}
+
+// stopVideo closes the managed mpv video window and clears session state.
+func (m *Model) stopVideo() {
+	if m.video == nil {
+		return
+	}
+	m.video.Stop()
+	m.video = nil
+	m.videoState = player.StateNotRunning
+	m.videoPos = 0
+	m.videoDur = 0
+	m.state = player.StateIdle
+}
+
+func (m *Model) videoTogglePause() tea.Cmd {
+	sess := m.video
+	if sess == nil {
 		return nil
 	}
-	cmd := exec.Command("mpv", argSets[0]...)
-	remaining := argSets[1:]
-	return tea.ExecProcess(cmd, func(err error) tea.Msg {
-		return videoDoneMsg{err: err, remaining: remaining}
-	})
+	return func() tea.Msg {
+		if err := sess.Client().TogglePause(); err != nil {
+			return videoActionMsg{err: err}
+		}
+		return videoActionMsg{notice: "Video pause toggled"}
+	}
 }
+
+func (m *Model) videoSeek(delta time.Duration) tea.Cmd {
+	sess := m.video
+	if sess == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		if err := sess.Client().Seek(delta, false); err != nil {
+			return videoActionMsg{err: err}
+		}
+		sign := "+"
+		text := delta.Round(time.Second).String()
+		if strings.HasPrefix(text, "-") {
+			sign = ""
+		}
+		return videoActionMsg{notice: fmt.Sprintf("Video seeked %s%s", sign, text)}
+	}
+}
+
 func (m *Model) toggleLikeSelected() tea.Cmd {
 	trk, ok := m.likeTarget()
 	if !ok {

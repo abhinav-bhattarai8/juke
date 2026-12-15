@@ -831,6 +831,9 @@ func (m *Model) renderNotice(w int) string {
 }
 
 func (m *Model) keyHints() string {
+	if m.video != nil {
+		return "video: space pause · [ ] seek ±5s · V/Esc close window · q quit"
+	}
 	switch m.tab {
 	case tabSearch:
 		if m.searchInputFocused {
@@ -866,6 +869,9 @@ func (m *Model) viewNow(w, h int) []string {
 func (m *Model) viewNowContent(w, h int) []string {
 	if w < 1 {
 		return nil
+	}
+	if m.video != nil {
+		return m.viewVideo(w, h)
 	}
 	active := m.state == player.StatePlaying || m.state == player.StatePaused
 
@@ -1296,6 +1302,57 @@ func (m *Model) renderBackgroundGrid(w, h int) [][]string {
 		}
 	}
 	return grid
+}
+
+// viewVideo is the Now screen while the managed mpv video window is open.
+func (m *Model) viewVideo(w, h int) []string {
+	lines := []string{
+		centerLine(m.theme.Accent.Render(truncate("VIDEO PLAYING IN MPV", maxInt(1, w-2))), w),
+		"",
+	}
+	title := strings.TrimSpace(m.videoTitle)
+	if title == "" {
+		title = "Video"
+	}
+	titleMax := w - 4
+	if titleMax > 58 {
+		titleMax = 58
+	}
+	if titleMax < 8 {
+		titleMax = maxInt(1, w-1)
+	}
+	lines = append(lines, centerLine(m.theme.Now.Render(marquee(title, titleMax, m.animFrame)), w))
+
+	stateText, stateStyle := "▶ playing", m.theme.Green
+	switch m.videoState {
+	case player.StatePaused:
+		stateText, stateStyle = "⏸ paused", m.theme.Amber
+	case player.StateNotRunning:
+		stateText, stateStyle = "■ stopped", m.theme.Dim
+	default:
+		if m.videoState == "" {
+			stateText, stateStyle = "▶ playing", m.theme.Green
+		}
+	}
+	lines = append(lines, "", centerLine(stateStyle.Render(stateText), w), "")
+
+	dur := m.videoDur
+	if dur > 0 || m.videoPos > 0 {
+		barW := 40
+		if w-16 < barW {
+			barW = w - 16
+		}
+		if barW < 8 {
+			barW = 8
+		}
+		bar := m.styledProgressBar(barW, m.videoPos, dur)
+		timeText := track.FormatDuration(m.videoPos) + " / " + track.FormatDuration(dur)
+		lines = append(lines, centerLine(bar, w), centerLine(m.theme.Dim.Render(timeText), w), "")
+	}
+	lines = append(lines,
+		centerLine(m.theme.Dim.Render(truncate("mpv video window · TUI stays active", maxInt(1, w-2))), w),
+	)
+	return lines
 }
 
 // centerVertically adds a little top breathing room so the big player sits

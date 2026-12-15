@@ -13,6 +13,7 @@ import (
 	"juke/internal/playlist"
 	"juke/internal/queue"
 	"juke/internal/track"
+	"juke/internal/video"
 )
 
 func testModel(t *testing.T) *Model {
@@ -433,6 +434,32 @@ func TestAccentSettingModal(t *testing.T) {
 	if m.modal != modalEditText || m.modalErr == "" {
 		t.Fatalf("expected validation error in modal, modal=%d err=%q", m.modal, m.modalErr)
 	}
+}
+
+func TestVideoViewRendersInsideApp(t *testing.T) {
+	m := testModel(t)
+	_ = queue.SetNowPlaying(track.Track{
+		Title:  "Video Song",
+		Artist: "Video Artist",
+		Query:  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		Video:  true,
+	})
+	m.reloadAll()
+	m.video = &video.Session{}
+	m.videoTitle = "Video Song — Video Artist"
+	m.videoState = player.StatePlaying
+	m.videoPos = 30_000_000_000
+	m.videoDur = 180_000_000_000
+	m.tab = tabNow
+	out := m.View()
+	if !strings.Contains(out, "VIDEO PLAYING IN MPV") {
+		t.Fatalf("video view header missing:\n%s", out)
+	}
+	if !strings.Contains(out, "video: space pause") {
+		t.Fatalf("video footer controls missing:\n%s", out)
+	}
+	assertLinesFitWidth(t, m, "video view")
+	m.video = nil
 }
 
 func TestSearchSourceCycles(t *testing.T) {
