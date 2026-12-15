@@ -168,6 +168,26 @@ func TestEntryToTrackModes(t *testing.T) {
 	}
 }
 
+func TestExtractVideoStreamPrefersMuxedProgressive(t *testing.T) {
+	entry := ytdlpEntry{
+		Formats: []ytdlpFormat{
+			{URL: "https://example.com/hls.m3u8", ACodec: "opus", VCodec: "avc1", Protocol: "m3u8_native", Height: 1080},
+			{URL: "https://example.com/video-only.m4v", ACodec: "none", VCodec: "avc1", Protocol: "https", Height: 1080},
+			{URL: "https://example.com/muxed-720.mp4", ACodec: "mp4a", VCodec: "avc1", Protocol: "https", Height: 720},
+		},
+	}
+	got, _ := extractVideoStream(entry)
+	if got != "https://example.com/muxed-720.mp4" {
+		t.Fatalf("extractVideoStream = %q, want muxed progressive", got)
+	}
+	// Fast path returns a progressive muxed entry URL.
+	entry2 := ytdlpEntry{URL: "https://example.com/selected.mp4", VCodec: "avc1", Protocol: "https"}
+	got, _ = extractVideoStream(entry2)
+	if got != "https://example.com/selected.mp4" {
+		t.Fatalf("extractVideoStream fast path = %q", got)
+	}
+}
+
 func TestLooksLikeVideoID(t *testing.T) {
 	if !looksLikeVideoID("dQw4w9WgXcQ") {
 		t.Fatal("expected valid video id")

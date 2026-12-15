@@ -29,6 +29,7 @@ type ytdlpFormat struct {
 	ACodec      string            `json:"acodec"`
 	VCodec      string            `json:"vcodec"`
 	ABR         float64           `json:"abr"`
+	Height      int               `json:"height"`
 	Protocol    string            `json:"protocol"`
 	HTTPHeaders map[string]string `json:"http_headers"`
 }
@@ -45,6 +46,7 @@ type ytdlpEntry struct {
 	ACodec             string            `json:"acodec"`
 	VCodec             string            `json:"vcodec"`
 	ABR                float64           `json:"abr"`
+	Height             int               `json:"height"`
 	Duration           float64           `json:"duration"`
 	HTTPHeaders        map[string]string `json:"http_headers"`
 	Entries            []ytdlpEntry      `json:"entries"`
@@ -294,6 +296,183 @@ func isVideoURL(raw string) bool {
 
 func ResolveSearch(ctx context.Context, query string) (track.Track, error) {
 	return ResolveWithClient(ctx, query, DefaultPlayerClients[0])
+}
+
+// ResolveVideoWithClient resolves a muxed progressive video+audio stream for a
+// YouTube (or other yt-dlp supported) video. It backs `juke watch` / the TUI's
+// terminal video mode, which plays the actual video via mpv's terminal output.
+func ResolveVideoWithClient(ctx context.Context, query, playerClient string) (track.Track, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return track.Track{}, errors.New("video query cannot be empty")
+	}
+	searchTarget := q
+	if !looksLikeURL(q) {
+		searchTarget = "ytsearch1:" + q
+	}
+
+	args := []string{
+		"--no-playlist",
+		"--no-download",
+		"--no-warnings",
+		"--no-progress",
+		"--socket-timeout", "10",
+		"--retries", "1",
+		"--extractor-retries", "1",
+	}
+	if strings.TrimSpace(playerClient) != "" {
+		args = append(args, "--extractor-args", "youtube:player_client="+playerClient)
+	}
+	args = append(args,
+		// Prefer a single progressive HTTP stream that already has both video
+		// and audio so mpv can render it without a DASH manifest.
+		"-f", "best[protocol^=http][vcodec!=none][acodec!=none]/best[protocol^=http]/best",
+		"--dump-single-json",
+		searchTarget,
+	)
+
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return track.Track{}, fmt.Errorf("yt-dlp video resolve failed: %w (%s)", err, errMsg)
+		}
+		return track.Track{}, fmt.Errorf("yt-dlp video resolve failed: %w", err)
+	}
+
+	var root ytdlpEntry
+	if err := json.Unmarshal(stdout.Bytes(), &root); err != nil {
+		return track.Track{}, fmt.Errorf("parse yt-dlp video json: %w", err)
+	}
+	entry := root
+	if strings.TrimSpace(entry.URL) == "" && len(entry.RequestedDownloads) == 0 && len(entry.Formats) == 0 && len(root.Entries) > 0 {
+		entry = root.Entries[0]
+	}
+
+	streamURL, headers := extractVideoStream(entry)
+	if streamURL == "" {
+		return track.Track{}, errors.New("yt-dlp returned no playable video stream")
+	}
+
+	title := strings.TrimSpace(entry.Title)
+	if title == "" {
+		title = strings.TrimSpace(root.Title)
+	}
+	artist := strings.TrimSpace(entry.Artist)
+	if artist == "" {
+		artist = strings.TrimSpace(entry.Uploader)
+	}
+	if artist == "" {
+		artist = strings.TrimSpace(root.Artist)
+	}
+	if artist == "" {
+		artist = strings.TrimSpace(root.Uploader)
+	}
+	duration := entry.Duration
+	if duration == 0 {
+		duration = root.Duration
+	}
+	durable := q
+	if !looksLikeURL(q) {
+		if wu := strings.TrimSpace(entry.WebpageURL); wu != "" {
+			durable = wu
+		} else if id := strings.TrimSpace(entry.ID); looksLikeVideoID(id) {
+			durable = "https://www.youtube.com/watch?v=" + id
+		}
+	}
+
+	return track.Track{
+		Title:       title,
+		Artist:      artist,
+		Query:       durable,
+		Duration:    time.Duration(duration * float64(time.Second)),
+		Video:       true,
+		StreamURL:   streamURL,
+		HTTPHeaders: headers,
+	}, nil
+}
+
+// extractVideoStream picks the best progressive stream that has both video and
+// audio, falling back to whatever progressive URL yt-dlp returned.
+func extractVideoStream(entry ytdlpEntry) (string, map[string]string) {
+	headers := entry.HTTPHeaders
+	if u := strings.TrimSpace(entry.URL); u != "" && !isTVHTML5URL(u) && !isHLSURL(u, entry.Protocol) {
+		vc := strings.ToLower(strings.TrimSpace(entry.VCodec))
+		if vc == "" || vc != "none" {
+			return u, headers
+		}
+	}
+
+	bestURL := ""
+	bestHeaders := headers
+	bestScore := -1000
+	bestHeight := -1
+	bestABR := -1.0
+
+	consider := func(u string, h map[string]string, acodec, vcodec, protocol string, abr float64, height int) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		score := 0
+		switch {
+		case isTVHTML5URL(u):
+			score -= 100
+		case isHLSURL(u, protocol):
+			score -= 50
+		default:
+			score += 30
+		}
+		vc := strings.ToLower(strings.TrimSpace(vcodec))
+		ac := strings.ToLower(strings.TrimSpace(acodec))
+		if vc != "" && vc != "none" {
+			score += 40
+		}
+		if ac != "" && ac != "none" {
+			score += 30
+		}
+		better := score > bestScore ||
+			(score == bestScore && height > bestHeight) ||
+			(score == bestScore && height == bestHeight && abr > bestABR)
+		if better {
+			bestScore = score
+			bestHeight = height
+			bestABR = abr
+			bestURL = u
+			if len(h) > 0 {
+				bestHeaders = h
+			} else {
+				bestHeaders = headers
+			}
+		}
+	}
+
+	for _, dl := range entry.RequestedDownloads {
+		consider(dl.URL, dl.HTTPHeaders, dl.ACodec, dl.VCodec, dl.Protocol, dl.ABR, dl.Height)
+	}
+	for _, f := range entry.Formats {
+		consider(f.URL, f.HTTPHeaders, f.ACodec, f.VCodec, f.Protocol, f.ABR, f.Height)
+	}
+	consider(entry.URL, headers, entry.ACodec, entry.VCodec, entry.Protocol, entry.ABR, entry.Height)
+
+	if bestURL != "" && bestScore > -50 {
+		return bestURL, bestHeaders
+	}
+	if u := strings.TrimSpace(entry.URL); u != "" {
+		return u, headers
+	}
+	for _, dl := range entry.RequestedDownloads {
+		if u := strings.TrimSpace(dl.URL); u != "" {
+			if len(dl.HTTPHeaders) > 0 {
+				return u, dl.HTTPHeaders
+			}
+			return u, headers
+		}
+	}
+	return "", nil
 }
 
 func looksLikeURL(s string) bool {
