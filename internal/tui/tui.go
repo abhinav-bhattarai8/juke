@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -632,7 +633,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modalTrack = track.Track{}
 			return m, m.openNewPlaylistModal()
 		case "x", "delete":
-			m.requestDeleteSelectedPlaylist()
+			m.removeLibrarySelection()
 		}
 
 	case tabHistory:
@@ -857,6 +858,53 @@ func (m *Model) submitNewPlaylist() {
 	} else {
 		m.setNotice(fmt.Sprintf("Created playlist %q", name))
 	}
+}
+
+// removeLibrarySelection removes a track from the selected playlist/Liked list
+// when the tracks pane is focused, or asks to delete the selected playlist when
+// the collections pane is focused.
+func (m *Model) removeLibrarySelection() {
+	if m.tab != tabLibrary {
+		return
+	}
+	if m.libraryPane == 0 {
+		m.requestDeleteSelectedPlaylist()
+		return
+	}
+	if len(m.libraryCollections) == 0 {
+		return
+	}
+	m.clampListCursor(&m.libraryCollectionIdx, len(m.libraryCollections))
+	col := m.libraryCollections[m.libraryCollectionIdx]
+	if col.downloads {
+		m.setNotice("Downloads are local files — remove them from the download folder")
+		return
+	}
+	if len(m.libraryTracks) == 0 {
+		m.setNotice("No track selected")
+		return
+	}
+	m.clampListCursor(&m.libraryTrackCursor, len(m.libraryTracks))
+	idx := m.libraryTrackCursor
+	trk := m.libraryTracks[idx]
+	selector := strconv.Itoa(idx + 1)
+
+	if col.liked {
+		if _, err := playlist.Unlike(selector); err != nil {
+			m.setNotice("Remove from Liked failed: " + err.Error())
+			return
+		}
+		m.reloadLibrary()
+		m.setNotice("Removed from Liked: " + trk.DisplayName())
+		return
+	}
+
+	if _, err := playlist.RemoveTrack(col.name, selector); err != nil {
+		m.setNotice("Remove from playlist failed: " + err.Error())
+		return
+	}
+	m.reloadLibrary()
+	m.setNotice(fmt.Sprintf("Removed from %q: %s", col.name, trk.DisplayName()))
 }
 
 func (m *Model) requestDeleteSelectedPlaylist() {

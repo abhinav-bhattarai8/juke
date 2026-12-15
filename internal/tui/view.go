@@ -823,7 +823,10 @@ func (m *Model) keyHints() string {
 	case tabQueue:
 		return "↑/↓ select · enter play · d remove · c clear · l like · P playlist · D download · q quit"
 	case tabLibrary:
-		return "tab pane · ↑/↓ select · enter play · N new · x delete · P add · l like · D download · q quit"
+		if m.libraryPane == 1 {
+			return "tab back · ↑/↓ select · enter play · x remove track · P add · l like · D download · q quit"
+		}
+		return "tab pane · ↑/↓ select · enter play · N new · x delete playlist · P add · l like · D download · q quit"
 	case tabHistory:
 		return "↑/↓ select · enter replay · c clear · l like · P playlist · D download · q quit"
 	case tabLyrics:

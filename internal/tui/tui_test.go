@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"juke/internal/player"
+	"juke/internal/playlist"
 	"juke/internal/queue"
 	"juke/internal/track"
 )
@@ -210,6 +211,65 @@ func TestSettingsDashboardShowsAllOptions(t *testing.T) {
 		if !strings.Contains(out, label) {
 			t.Errorf("settings view missing %q:\n%s", label, out)
 		}
+	}
+}
+
+func TestRemoveTracksFromPlaylistAndLiked(t *testing.T) {
+	m := testModel(t)
+
+	if err := playlist.Create("Mix"); err != nil {
+		t.Fatal(err)
+	}
+	trackA := track.Track{Title: "Song A", Artist: "Artist A", Query: "https://www.youtube.com/watch?v=aaaaaaaaaaa"}
+	trackB := track.Track{Title: "Song B", Artist: "Artist B", Query: "https://www.youtube.com/watch?v=bbbbbbbbbbb"}
+	if _, err := playlist.AddTrack("Mix", trackA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := playlist.AddTrack("Mix", trackB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := playlist.Like(trackA); err != nil {
+		t.Fatal(err)
+	}
+
+	m.tab = tabLibrary
+	m.libraryPane = 1
+	m.reloadLibrary()
+
+	// Find and select the "Mix" playlist.
+	mixIdx := -1
+	for i, c := range m.libraryCollections {
+		if c.name == "Mix" {
+			mixIdx = i
+		}
+	}
+	if mixIdx < 0 {
+		t.Fatalf("Mix playlist missing from library: %+v", m.libraryCollections)
+	}
+	m.libraryCollectionIdx = mixIdx
+	m.libraryTrackCursor = 0
+	m.syncLibraryTracks()
+
+	m.Update(key("x"))
+	pl, err := playlist.Get("Mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pl.Tracks) != 1 || pl.Tracks[0].Title != "Song B" {
+		t.Fatalf("expected Song A removed from playlist, got %+v", pl.Tracks)
+	}
+
+	// Select Liked and remove its track.
+	m.libraryCollectionIdx = 0
+	m.libraryTrackCursor = 0
+	m.syncLibraryTracks()
+	m.Update(key("x"))
+	liked, err := playlist.LoadLiked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liked) != 0 {
+		t.Fatalf("expected Liked to be empty, got %+v", liked)
 	}
 }
 
