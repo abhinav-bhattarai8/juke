@@ -129,14 +129,36 @@ func extractSourceFlag(args []string) (source string, rest []string, err error) 
 }
 
 func cmdPlay(args []string) int {
-	source, filtered, err := extractSourceFlag(args)
+	watch := false
+	cleanArgs := make([]string, 0, len(args))
+	for _, a := range args {
+		switch a {
+		case "--watch", "--video":
+			watch = true
+		default:
+			cleanArgs = append(cleanArgs, a)
+		}
+	}
+	source, filtered, err := extractSourceFlag(cleanArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Play error: %v\n", err)
 		return 1
 	}
 	if len(filtered) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke play [--source auto|youtube-music|youtube|soundcloud] <query or URL> | --playlist <name> | --liked")
+		fmt.Fprintln(os.Stderr, "Usage: juke play [--source auto|youtube-music|youtube|soundcloud] [--watch] <query or URL> | --playlist <name> | --liked")
 		return 1
+	}
+	if watch {
+		if strings.HasPrefix(filtered[0], "-") {
+			fmt.Fprintln(os.Stderr, "Play error: --watch cannot be combined with playlist options")
+			return 1
+		}
+		watchArgs := make([]string, 0, len(filtered)+2)
+		if source != "" {
+			watchArgs = append(watchArgs, "--source", source)
+		}
+		watchArgs = append(watchArgs, filtered...)
+		return cmdWatch(watchArgs)
 	}
 
 	mgr := playback.New()
@@ -1150,6 +1172,7 @@ func cmdDownload(args []string) int {
 // streaming is reset first so two players never output audio at once.
 func cmdWatch(args []string) int {
 	vo := "tct"
+	source := ""
 	var queryParts []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -1163,25 +1186,47 @@ func cmdWatch(args []string) int {
 			i++
 		case strings.HasPrefix(a, "--vo="):
 			vo = strings.TrimPrefix(a, "--vo=")
+		case a == "--source" || a == "-s":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Watch error: --source requires a value")
+				return 1
+			}
+			source = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--source="):
+			source = strings.TrimPrefix(a, "--source=")
 		default:
 			queryParts = append(queryParts, a)
 		}
 	}
 	if len(queryParts) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke watch [--vo=tct|gpu|...] <YouTube query or video URL>")
+		fmt.Fprintln(os.Stderr, "Usage: juke watch [--source youtube] [--vo=tct|gpu|...] <query or video URL>")
+		return 1
+	}
+	if source != "" && !resolver.ValidSource(source) {
+		fmt.Fprintf(os.Stderr, "Watch error: unknown source %q (valid: %s)\n", source, strings.Join(resolver.SourceChoices, ", "))
 		return 1
 	}
 	query := strings.Join(queryParts, " ")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+
+	target := query
+	// For SoundCloud source queries, first resolve a page/video URL.
+	if source == "soundcloud" && !strings.HasPrefix(strings.ToLower(query), "http://") && !strings.HasPrefix(strings.ToLower(query), "https://") {
+		if results, err := resolver.SearchWithSource(ctx, query, source, 1); err == nil && len(results) > 0 && results[0].Query != "" {
+			target = results[0].Query
+		}
+	}
+
 	var (
 		resolved track.Track
 		lastErr  error
 	)
 	for _, clientProfile := range resolver.DefaultPlayerClients {
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, 12*time.Second)
-		trk, err := resolver.ResolveVideoWithClient(attemptCtx, query, clientProfile)
+		trk, err := resolver.ResolveVideoWithClient(attemptCtx, target, clientProfile)
 		attemptCancel()
 		if err != nil {
 			lastErr = err
@@ -1348,7 +1393,7 @@ func printUsage() {
 
 Usage:
   juke [tui]                                      Interactive Quick-Access TUI
-  juke play [--source <src>] <query or URL>       Resolve fresh stream and play
+  juke play [--source <src>] [--watch] <query>    Resolve fresh stream and play (--watch video)
   juke play --playlist <name>                     Play a local playlist (or "Liked")
   juke play --liked                               Play the Liked list
   juke pause | stop | status | reset              Playback controls
@@ -1377,7 +1422,7 @@ Usage:
   juke search [--source <src>] <query>            Search YT Music, YouTube or SoundCloud
   juke lyrics [query or URL]                      Fetch lyrics (LRCLIB) for current/query
   juke download [--dir D] [--format F] <query>    Save audio locally with yt-dlp
-  juke watch [--vo=tct] <query or video URL>      Play real video in terminal (mpv tct)
+  juke watch [--source <src>] [--vo=tct] <query>  Play real video in terminal (mpv tct)
   juke config [show|get|set|reset|path]           Themes, visualizer, spinner, sources
   juke help                                       Show this help
 
