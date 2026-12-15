@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
+	"juke/internal/config"
 	"juke/internal/history"
 	"juke/internal/lyrics"
 	"juke/internal/player"
@@ -115,13 +116,66 @@ func newTheme(name string) themeStyles {
 	}
 }
 
+// buildTheme resolves the configured theme name, monochrome override and
+// optional custom accent color into the runtime style set.
+func buildTheme(cfg config.Config) themeStyles {
+	name := cfg.Theme
+	if !cfg.Color {
+		name = "mono"
+	}
+	th := newTheme(name)
+	if !th.Mono && strings.TrimSpace(cfg.Accent) != "" {
+		c := lipgloss.Color(cfg.Accent)
+		th.Accent = lipgloss.NewStyle().Bold(true).Foreground(c)
+		th.Brand = lipgloss.NewStyle().Bold(true).Foreground(c)
+		th.Border = c
+		th.TabActive = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#000000")).Background(c)
+		th.Selected = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#000000")).Background(c)
+		if len(th.Colors) > 0 {
+			th.Colors[0] = c
+		} else {
+			th.Colors = []lipgloss.Color{c}
+		}
+	}
+	return th
+}
+
 // --- Width / layout helpers ------------------------------------------------
+
+// sanitizeText removes control characters (tabs/newlines/escapes) that would
+// break terminal cell width calculations or inject terminal escape sequences.
+func sanitizeText(s string) string {
+	needsWork := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029 {
+			needsWork = true
+			break
+		}
+	}
+	if !needsWork {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029:
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f:
+			// drop other control characters (including ESC)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // truncate shortens plain text to maxWidth terminal cells, appending an ellipsis.
 func truncate(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
+	s = sanitizeText(s)
 	if runewidth.StringWidth(s) <= maxWidth {
 		return s
 	}
@@ -274,15 +328,19 @@ func (m *Model) View() string {
 	}
 	w, h := m.width, m.height
 
-	// Keep every rendered line at most w-1 cells wide so it can never
-	// auto-wrap on the terminal's last column (which causes scrolling and
-	// flicker, especially with side-by-side panes).
-	bodyW := w - 1
+	// Render every line at exactly bodyW = w-2 cells: two spare columns so
+	// ambiguous-width glyphs can never trigger auto-wrap on the last column,
+	// and fixed-width padding so shorter lines never leave stale characters
+	// behind between frames (the usual source of flicker/ghosting in split view).
+	bodyW := w - 2
 	if bodyW < 1 {
 		bodyW = w
 	}
+	if bodyW < 1 {
+		bodyW = 1
+	}
 	top := m.renderTopBar(bodyW)
-	separator := m.theme.Divider.Render(strings.Repeat("─", maxInt(1, bodyW)))
+	separator := m.theme.Divider.Render(strings.Repeat("─", bodyW))
 	// top(1) + sep(1) + body + sep(1) + notice(1) + keys(1) = body + 5.
 	bodyHeight := h - 5
 	if bodyHeight < 1 {
@@ -304,14 +362,30 @@ func (m *Model) View() string {
 	m.searchInput.Width = inputW
 
 	var body string
-	if m.modal != modalNone {
+	switch {
+	case m.modal != modalNone:
 		body = m.renderModalBody(bodyW, bodyHeight)
-	} else {
+	case m.backgroundActive(bodyW, bodyHeight):
+		body = m.renderNowWithBackground(bodyW, bodyHeight)
+	case m.cfg.UiStyle == "glass" && bodyW >= 6 && bodyHeight >= 4:
+		body = m.renderGlassBody(bodyW, bodyHeight)
+	default:
 		body = m.renderMainBody(bodyW, bodyHeight)
 	}
 	notice := m.renderNotice(bodyW)
 	keys := m.theme.Dim.Render(truncate(m.keyHints(), maxInt(1, bodyW)))
-	return strings.Join([]string{top, separator, body, separator, notice, keys}, "\n")
+
+	bodyLines := padLines(strings.Split(body, "\n"), bodyHeight)
+	out := make([]string, 0, bodyHeight+5)
+	out = append(out, padDisplay(top, bodyW))
+	out = append(out, padDisplay(separator, bodyW))
+	for _, l := range bodyLines {
+		out = append(out, padDisplay(l, bodyW))
+	}
+	out = append(out, padDisplay(separator, bodyW))
+	out = append(out, padDisplay(notice, bodyW))
+	out = append(out, padDisplay(keys, bodyW))
+	return strings.Join(out, "\n")
 }
 
 func (m *Model) renderTopBar(w int) string {
@@ -355,7 +429,7 @@ func (m *Model) renderMainBody(w, h int) string {
 	rightW := w - leftW - 3
 	leftLines := m.renderPane(leftTab, leftW, h, leftFocused)
 	rightLines := m.renderPane(rightTab, rightW, h, !leftFocused)
-	divider := m.theme.Divider.Render(" │ ")
+	divider := m.theme.Divider.Render(" | ")
 	out := make([]string, h)
 	for i := 0; i < h; i++ {
 		out[i] = padDisplay(leftLines[i], leftW) + divider + padDisplay(rightLines[i], rightW)
@@ -447,6 +521,7 @@ func marquee(text string, maxWidth, frame int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
+	text = sanitizeText(text)
 	if runewidth.StringWidth(text) <= maxWidth {
 		return text
 	}
@@ -761,7 +836,7 @@ func (m *Model) keyHints() string {
 		if m.searchInputFocused {
 			return "enter search · esc leave input · ctrl+s source · ctrl+c quit"
 		}
-		return "↑/↓ select · enter play · a queue · l like · P playlist · D download · S source · / edit · q quit"
+		return "↑/↓ select · enter play · V video · a queue · l like · P playlist · D download · S source · / edit · q quit"
 	case tabQueue:
 		return "↑/↓ select · enter play · d remove · c clear · l like · P playlist · D download · q quit"
 	case tabLibrary:
@@ -785,6 +860,10 @@ func (m *Model) keyHints() string {
 // viewNow is the big player screen. It shows only the single chosen
 // visualization and no duplicated strips.
 func (m *Model) viewNow(w, h int) []string {
+	return centerVertically(m.viewNowContent(w, h), h)
+}
+
+func (m *Model) viewNowContent(w, h int) []string {
 	if w < 1 {
 		return nil
 	}
@@ -803,7 +882,7 @@ func (m *Model) viewNow(w, h int) []string {
 			"",
 			centerLine(m.theme.Dim.Render("Nothing playing yet"), w),
 		)
-		return centerVertically(lines, h)
+		return lines
 	}
 
 	np := track.Track{}
@@ -932,7 +1011,291 @@ func (m *Model) viewNow(w, h int) []string {
 			lines = append(lines, "", centerLine(m.theme.Dim.Render(truncate("♪ "+np.Query, srcMax)), w))
 		}
 	}
-	return centerVertically(lines, h)
+	return lines
+}
+
+// backgroundActive reports whether the animated background should render
+// behind the Now player card.
+func (m *Model) backgroundActive(w, h int) bool {
+	return m.modal == modalNone &&
+		m.tab == tabNow &&
+		!m.split &&
+		m.cfg.Background != "off" &&
+		w >= 36 && h >= 12
+}
+
+// renderGlassBody wraps the body content in a rounded, colored panel border.
+func (m *Model) renderGlassBody(w, h int) string {
+	innerW := w - 2
+	innerH := h - 2
+	if innerW < 1 || innerH < 1 {
+		return m.renderMainBody(w, h)
+	}
+	lines := padLines(strings.Split(m.renderMainBody(innerW, innerH), "\n"), innerH)
+	border := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Border)
+	if m.theme.Mono {
+		border = m.theme.Dim
+	}
+	out := make([]string, 0, h)
+	out = append(out, border.Render("╭"+strings.Repeat("─", innerW)+"╮"))
+	for _, l := range lines {
+		out = append(out, border.Render("│")+padDisplay(l, innerW)+border.Render("│"))
+	}
+	out = append(out, border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+	return strings.Join(out, "\n")
+}
+
+// renderNowWithBackground draws the chosen animated background across the full
+// body and places the Now player (optionally in a glass card) in the center.
+func (m *Model) renderNowWithBackground(w, h int) string {
+	glass := m.cfg.UiStyle == "glass"
+	borderX, borderY := 0, 0
+	if glass {
+		borderX, borderY = 2, 2
+	}
+	cardW := w - 10
+	if cardW > 74 {
+		cardW = 74
+	}
+	if cardW < 28 {
+		cardW = w - 2
+	}
+	if cardW < 12 {
+		cardW = w
+	}
+	innerW := cardW - borderX
+	if innerW < 8 {
+		innerW = cardW
+		glass = false
+	}
+	maxContentH := h - borderY
+	if maxContentH < 1 {
+		maxContentH = 1
+	}
+	content := trimBlankLines(m.viewNowContent(innerW, maxContentH))
+	if len(content) > maxContentH {
+		content = content[:maxContentH]
+	}
+	cardLines := make([]string, 0, len(content)+borderY)
+	if glass {
+		border := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Border)
+		if m.theme.Mono {
+			border = m.theme.Dim
+		}
+		cardLines = append(cardLines, border.Render("╭"+strings.Repeat("─", innerW)+"╮"))
+		for _, l := range content {
+			cardLines = append(cardLines, border.Render("│")+padDisplay(l, innerW)+border.Render("│"))
+		}
+		cardLines = append(cardLines, border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+	} else {
+		for _, l := range content {
+			cardLines = append(cardLines, padDisplay(l, innerW))
+		}
+		cardW = innerW
+	}
+	if len(cardLines) > h {
+		cardLines = cardLines[:h]
+	}
+	left := (w - cardW) / 2
+	if left < 0 {
+		left = 0
+	}
+	top := (h - len(cardLines)) / 2
+	if top < 0 {
+		top = 0
+	}
+	grid := m.renderBackgroundGrid(w, h)
+	rows := make([]string, h)
+	for r := 0; r < h; r++ {
+		var b strings.Builder
+		leftEnd := minInt(left, w)
+		for c := 0; c < leftEnd; c++ {
+			b.WriteString(grid[r][c])
+		}
+		if r >= top && r < top+len(cardLines) {
+			b.WriteString(padDisplay(cardLines[r-top], cardW))
+		} else {
+			rightStart := minInt(left+cardW, w)
+			for c := leftEnd; c < rightStart; c++ {
+				b.WriteString(grid[r][c])
+			}
+		}
+		startRight := minInt(left+cardW, w)
+		for c := startRight; c < w; c++ {
+			b.WriteString(grid[r][c])
+		}
+		rows[r] = b.String()
+	}
+	return strings.Join(rows, "\n")
+}
+
+// trimBlankLines removes empty/whitespace-only lines from both ends.
+func trimBlankLines(lines []string) []string {
+	isBlank := func(s string) bool {
+		return strings.TrimSpace(ansi.Strip(s)) == ""
+	}
+	start := 0
+	for start < len(lines) && isBlank(lines[start]) {
+		start++
+	}
+	end := len(lines)
+	for end > start && isBlank(lines[end-1]) {
+		end--
+	}
+	return lines[start:end]
+}
+
+func hash3(x, y, z int) uint32 {
+	h := uint32(x)*374761393 + uint32(y)*668265263 + uint32(z)*2654435761
+	h = (h ^ (h >> 13)) * 1274126177
+	return h ^ (h >> 16)
+}
+
+// renderBackgroundGrid renders an animated, ASCII-cell background. Each cell is
+// a single-width (possibly styled) string so the player card can be overlaid
+// cleanly without breaking ANSI sequences or width calculations.
+func (m *Model) renderBackgroundGrid(w, h int) [][]string {
+	grid := make([][]string, h)
+	for r := range grid {
+		grid[r] = make([]string, w)
+		for c := range grid[r] {
+			grid[r][c] = " "
+		}
+	}
+	if w <= 0 || h <= 0 {
+		return grid
+	}
+	palette := m.theme.Colors
+	styled := func(ch string, ci int) string {
+		if ch == "" || ch == " " {
+			return " "
+		}
+		if m.theme.Mono || len(palette) == 0 {
+			return m.theme.Dim.Render(ch)
+		}
+		st := lipgloss.NewStyle().Foreground(palette[ci%len(palette)])
+		return st.Render(ch)
+	}
+	frame := m.tickCount
+
+	switch m.cfg.Background {
+	case "stars":
+		for r := 0; r < h; r++ {
+			for c := 0; c < w; c++ {
+				hv := hash3(c/2, r, 3)
+				if hv%29 != 0 {
+					continue
+				}
+				if (frame/6+int(hv))%8 == 0 {
+					continue
+				}
+				ch := "."
+				if hv%3 == 0 {
+					ch = "*"
+				}
+				grid[r][c] = styled(ch, int(hv))
+			}
+		}
+	case "rain":
+		for c := 0; c < w; c++ {
+			hv := hash3(c, 0, 7)
+			if hv%3 == 0 {
+				continue
+			}
+			speed := 1 + int(hv%3)
+			length := 3 + int((hv/7)%5)
+			head := (frame*speed/2 + int(hv)) % (h + length)
+			for k := 0; k < length; k++ {
+				r := head - k
+				if r < 0 || r >= h {
+					continue
+				}
+				ch, ci := ".", 2
+				switch {
+				case k == 0:
+					ch, ci = "|", 0
+				case k == 1:
+					ch, ci = "|", 1
+				case k < 4:
+					ch, ci = ":", 2
+				}
+				grid[r][c] = styled(ch, ci)
+			}
+		}
+	case "matrix":
+		cols := w/2 + 1
+		for c := 0; c < cols; c++ {
+			x := c * 2
+			if x >= w {
+				break
+			}
+			hv := hash3(c, 0, 13)
+			head := (frame/2 + int(hv)) % (h + 4)
+			for k := 0; k < 5; k++ {
+				r := head - k
+				if r < 0 || r >= h {
+					continue
+				}
+				if (hv+uint32(k)+uint32(frame/4))%5 == 0 {
+					continue
+				}
+				ch := "0"
+				if (int(hv)+k+frame/3)%2 == 0 {
+					ch = "1"
+				}
+				ci := 2
+				if k == 0 {
+					ci = 0
+				} else if k < 3 {
+					ci = 1
+				}
+				grid[r][x] = styled(ch, ci)
+			}
+		}
+	case "aurora":
+		for c := 0; c < w; c++ {
+			x := float64(c) * 0.08
+			t := float64(frame) * 0.05
+			for band := 0; band < 3; band++ {
+				y := float64(h)*0.35 +
+					math.Sin(x*1.3+t+float64(band)*1.4)*float64(h)*0.18 +
+					(float64(band)-1)*float64(h)*0.12
+				r := int(math.Round(y))
+				for dr := -1; dr <= 1; dr++ {
+					rr := r + dr
+					if rr < 0 || rr >= h {
+						continue
+					}
+					if dr != 0 && hash3(c, rr, band)%3 == 0 {
+						continue
+					}
+					ch := "~"
+					if dr != 0 {
+						ch = "."
+					}
+					grid[rr][c] = styled(ch, band)
+				}
+			}
+		}
+	case "plasma":
+		for r := 0; r < h; r++ {
+			for c := 0; c < w; c++ {
+				v := math.Sin(float64(c)*0.16+float64(frame)*0.11) +
+					math.Sin(float64(r)*0.28-float64(frame)*0.07) +
+					math.Sin(float64(c+r)*0.09+float64(frame)*0.05)
+				if v < 0.9 {
+					continue
+				}
+				ch := "+"
+				if v > 1.5 {
+					ch = "*"
+				}
+				ci := int((float64(c)+float64(r)+float64(frame)*0.5)/4) % maxInt(1, len(palette))
+				grid[r][c] = styled(ch, ci)
+			}
+		}
+	}
+	return grid
 }
 
 // centerVertically adds a little top breathing room so the big player sits
@@ -1035,7 +1398,7 @@ func (m *Model) viewQueue(w, h int) []string {
 	for i := start; i < end; i++ {
 		marker := ""
 		if i == m.queueState.Index {
-			marker = "▶"
+			marker = ">"
 		}
 		selected := i == m.queueCursor
 		lines = append(lines, m.renderTrackRow(i, m.queueState.Items[i], selected, marker, w))
@@ -1148,7 +1511,7 @@ func (m *Model) viewLyrics(w, h int) []string {
 			text = truncate(text, maxInt(1, w-3))
 			switch {
 			case i == cur:
-				lines = append(lines, m.theme.Accent.Render("▸ "+text))
+				lines = append(lines, m.theme.Accent.Render("> "+text))
 			case cur >= 0 && i < cur:
 				lines = append(lines, m.theme.Dim.Render("  "+text))
 			default:
@@ -1210,7 +1573,7 @@ func (m *Model) viewSettings(w, h int) []string {
 	// Preview block: spinning glyph, chosen visualizer and palette swatches.
 	previewCols := minInt(34, maxInt(8, w-8))
 	var preview []string
-	preview = append(preview, "", m.theme.Dim.Render("Preview"))
+	preview = append(preview, "", m.theme.Dim.Render(truncate("Preview · "+m.cfg.UiStyle+" · bg "+m.cfg.Background, maxInt(1, w-2))))
 	preview = append(preview, " "+m.theme.Amber.Render(m.previewSpinnerGlyph())+"  "+m.theme.Now.Render("juke preview"))
 	if m.cfg.Visualizer == "off" {
 		preview = append(preview, " "+m.theme.Dim.Render("visualizer off"))
@@ -1345,6 +1708,9 @@ func (m *Model) modalBox(w int) string {
 		if m.modalField == "download_dir" {
 			title = "Download folder"
 		}
+		if m.modalField == "accent" {
+			title = "Accent color (hex, or default)"
+		}
 		lines = append(lines,
 			m.theme.Accent.Render(truncate(title, innerW)),
 			"",
@@ -1368,7 +1734,7 @@ func (m *Model) modalBox(w int) string {
 func (m *Model) renderHistoryRow(index int, e history.Entry, selected bool, width int) string {
 	prefix := "  "
 	if selected {
-		prefix = "▸ "
+		prefix = "> "
 	}
 	idx := fmt.Sprintf("%2d.", index+1)
 	dur := ""
@@ -1396,7 +1762,7 @@ func (m *Model) renderHistoryRow(index int, e history.Entry, selected bool, widt
 func (m *Model) renderTrackRow(index int, trk track.Track, selected bool, marker string, width int) string {
 	prefix := "  "
 	if selected {
-		prefix = "▸ "
+		prefix = "> "
 	}
 	markerCol := " "
 	if marker != "" {
@@ -1488,7 +1854,7 @@ func (m *Model) viewLibrary(w, h int) []string {
 	} else {
 		rightHeader = m.theme.Amber.Render(rightHeader)
 	}
-	lines := []string{leftHeader + m.theme.Divider.Render(" │ ") + rightHeader}
+	lines := []string{leftHeader + m.theme.Divider.Render(" | ") + rightHeader}
 
 	rows := h - 1
 	if rows <= 0 {
@@ -1528,7 +1894,7 @@ func (m *Model) viewLibrary(w, h int) []string {
 			}
 		}
 
-		lines = append(lines, leftCell+m.theme.Divider.Render(" │ ")+rightCell)
+		lines = append(lines, leftCell+m.theme.Divider.Render(" | ")+rightCell)
 	}
 	return lines
 }

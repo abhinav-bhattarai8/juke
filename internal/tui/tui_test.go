@@ -205,9 +205,13 @@ func TestSplitViewAndMarquee(t *testing.T) {
 func assertLinesFitWidth(t *testing.T, m *Model, label string) {
 	t.Helper()
 	out := m.View()
+	wantW := m.width - 2
+	if wantW < 1 {
+		wantW = m.width
+	}
 	for i, line := range strings.Split(out, "\n") {
-		if w := lipgloss.Width(line); w > m.width {
-			t.Fatalf("%s line %d width %d exceeds terminal width %d: %q", label, i, w, m.width, line)
+		if w := lipgloss.Width(line); w != wantW {
+			t.Fatalf("%s line %d width %d, want exact padded width %d: %q", label, i, w, wantW, line)
 		}
 	}
 }
@@ -303,7 +307,7 @@ func TestSettingsDashboardShowsAllOptions(t *testing.T) {
 	m := testModel(t)
 	m.tab = tabSettings
 	out := m.View()
-	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Repeat", "Shuffle", "Download folder", "Color"} {
+	for _, label := range []string{"Theme", "Visualizer", "Spinner", "Video output", "UI style", "Background", "Accent color", "Repeat", "Shuffle", "Download folder", "Color"} {
 		if !strings.Contains(out, label) {
 			t.Errorf("settings view missing %q:\n%s", label, out)
 		}
@@ -366,6 +370,68 @@ func TestRemoveTracksFromPlaylistAndLiked(t *testing.T) {
 	}
 	if len(liked) != 0 {
 		t.Fatalf("expected Liked to be empty, got %+v", liked)
+	}
+}
+
+func TestCustomizationStylesRenderWithinTerminal(t *testing.T) {
+	m := testModel(t)
+	_ = queue.SetNowPlaying(track.Track{
+		Title:  "A Very Long Song Title For Background And Glass Testing",
+		Artist: "Artist Name",
+		Query:  "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+		Video:  true,
+	})
+	m.reloadAll()
+	m.state = player.StatePlaying
+	m.position = 12_000_000_000
+	m.duration = 180_000_000_000
+
+	for _, style := range []string{"classic", "glass"} {
+		for _, bg := range []string{"off", "stars", "rain", "matrix", "aurora", "plasma"} {
+			m.cfg.UiStyle = style
+			m.cfg.Background = bg
+			m.cfg.Accent = "#FF00AA"
+			m.theme = buildTheme(m.cfg)
+
+			for _, width := range []int{60, 80, 100} {
+				m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+				m.split = false
+				m.tab = tabNow
+				assertLinesFitWidth(t, m, fmt.Sprintf("%s/%s single width %d", style, bg, width))
+				if lines := strings.Split(m.View(), "\n"); len(lines) != 30 {
+					t.Fatalf("%s/%s single rendered %d lines", style, bg, len(lines))
+				}
+				m.split = true
+				m.splitTab = tabLyrics
+				assertLinesFitWidth(t, m, fmt.Sprintf("%s/%s split width %d", style, bg, width))
+				m.split = false
+			}
+		}
+	}
+}
+
+func TestAccentSettingModal(t *testing.T) {
+	m := testModel(t)
+	m.tab = tabSettings
+	m.settingsCursor = setAccent
+	m.Update(key("right"))
+	if m.modal != modalEditText || m.modalField != "accent" {
+		t.Fatalf("expected accent edit modal, got modal=%d field=%q", m.modal, m.modalField)
+	}
+	m.modalInput.SetValue("#123456")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal != modalNone {
+		t.Fatalf("modal should close, got %d", m.modal)
+	}
+	if m.cfg.Accent != "#123456" {
+		t.Fatalf("accent = %q, want #123456", m.cfg.Accent)
+	}
+	// Invalid value keeps modal open.
+	m.Update(key("right"))
+	m.modalInput.SetValue("not-a-color")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal != modalEditText || m.modalErr == "" {
+		t.Fatalf("expected validation error in modal, modal=%d err=%q", m.modal, m.modalErr)
 	}
 }
 

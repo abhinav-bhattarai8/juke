@@ -65,6 +65,10 @@ const (
 	setTheme = iota
 	setVisualizer
 	setSpinner
+	setVideoOutput
+	setUiStyle
+	setBackground
+	setAccent
 	setSource
 	setFormat
 	setRepeat
@@ -78,6 +82,10 @@ var settingLabels = [settingsCount]string{
 	"Theme",
 	"Visualizer",
 	"Spinner",
+	"Video output",
+	"UI style",
+	"Background",
+	"Accent color",
 	"Default source",
 	"Download format",
 	"Repeat",
@@ -116,12 +124,13 @@ type lyricsDoneMsg struct {
 }
 
 type videoReadyMsg struct {
-	args []string
-	err  error
+	argSets [][]string
+	err     error
 }
 
 type videoDoneMsg struct {
-	err error
+	err       error
+	remaining [][]string
 }
 
 // collection is a virtual library row: Liked, a user playlist or Downloads.
@@ -234,7 +243,7 @@ func newModel() *Model {
 	m := &Model{
 		mgr:                playback.New(),
 		cfg:                cfg,
-		theme:              newTheme(effectiveThemeName(cfg)),
+		theme:              buildTheme(cfg),
 		searchInput:        ti,
 		modalInput:         mi,
 		searchInputFocused: false,
@@ -247,13 +256,6 @@ func newModel() *Model {
 	m.mgr.Shuffle = cfg.Shuffle
 	m.reloadAll()
 	return m
-}
-
-func effectiveThemeName(cfg config.Config) string {
-	if !cfg.Color {
-		return "mono"
-	}
-	return cfg.Theme
 }
 
 // Init kicks off the animation/status tick loop.
@@ -404,18 +406,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setNotice("Video failed: " + msg.err.Error())
 			return m, nil
 		}
+		if len(msg.argSets) == 0 {
+			m.setNotice("Video failed: no output configured")
+			return m, nil
+		}
 		// Hand the terminal to foreground mpv for the actual video, then the
 		// TUI resumes on the alt screen when mpv exits.
 		m.mgr.Player.Reset()
 		m.state = player.StateNotRunning
 		m.position = 0
 		m.duration = 0
-		cmd := exec.Command("mpv", msg.args...)
-		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-			return videoDoneMsg{err: err}
-		})
+		return m, m.startVideoExec(msg.argSets)
 
 	case videoDoneMsg:
+		if msg.err != nil && len(msg.remaining) > 0 {
+			// e.g. terminal tct is unavailable in this console; fall back to a
+			// normal mpv window so the video is still visible.
+			m.setNotice("Video output failed; trying fallback output…")
+			return m, m.startVideoExec(msg.remaining)
+		}
 		m.reloadAll()
 		if msg.err != nil {
 			m.setNotice("Video playback error: " + msg.err.Error())
@@ -544,7 +553,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "r":
 		m.cfg = config.Load()
-		m.theme = newTheme(effectiveThemeName(m.cfg))
+		m.theme = buildTheme(m.cfg)
 		m.searchSource = resolver.NormalizeSource(m.cfg.DefaultSource)
 		m.mgr.Source = m.searchSource
 		m.mgr.Repeat = m.cfg.Repeat
@@ -932,6 +941,15 @@ func (m *Model) openEditDownloadDirModal() tea.Cmd {
 	return m.modalInput.Focus()
 }
 
+func (m *Model) openEditAccentModal() tea.Cmd {
+	m.modal = modalEditText
+	m.modalField = "accent"
+	m.modalInput.SetValue(m.cfg.Accent)
+	m.modalInput.Placeholder = "#RRGGBB or default"
+	m.modalErr = ""
+	return m.modalInput.Focus()
+}
+
 func (m *Model) submitEditModal() {
 	value := strings.TrimSpace(m.modalInput.Value())
 	switch m.modalField {
@@ -953,6 +971,24 @@ func (m *Model) submitEditModal() {
 		m.closeModal()
 		m.reloadLibrary()
 		m.setNotice("Download folder: " + m.cfg.DownloadDir)
+	case "accent":
+		cfg := m.cfg
+		if err := config.Set(&cfg, "accent", value); err != nil {
+			m.modalErr = err.Error()
+			return
+		}
+		if err := config.Save(cfg); err != nil {
+			m.modalErr = "Save failed: " + err.Error()
+			return
+		}
+		m.cfg = config.Load()
+		m.theme = buildTheme(m.cfg)
+		m.closeModal()
+		if m.cfg.Accent == "" {
+			m.setNotice("Accent color: theme default")
+		} else {
+			m.setNotice("Accent color: " + m.cfg.Accent)
+		}
 	default:
 		m.closeModal()
 	}
@@ -1481,8 +1517,9 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 		return nil
 	}
 	m.busy = true
-	m.busyLabel = "Preparing terminal video"
+	m.busyLabel = "Preparing video"
 	m.setNotice("Resolving video stream…")
+	voSequence := player.VideoOutputSequence(m.cfg.VideoOutput)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -1492,7 +1529,11 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 			resolved, err := resolver.ResolveVideoWithClient(attemptCtx, target, profile)
 			attemptCancel()
 			if err == nil && strings.TrimSpace(resolved.StreamURL) != "" {
-				return videoReadyMsg{args: player.TerminalVideoArgs(resolved.StreamURL, resolved.HTTPHeaders, "tct")}
+				argSets := make([][]string, 0, len(voSequence))
+				for _, vo := range voSequence {
+					argSets = append(argSets, player.TerminalVideoArgsWithAudio(resolved.StreamURL, resolved.HTTPHeaders, resolved.AudioURL, resolved.AudioHTTPHeaders, vo))
+				}
+				return videoReadyMsg{argSets: argSets}
 			}
 			if err != nil {
 				lastErr = err
@@ -1505,6 +1546,18 @@ func (m *Model) watchVideoCmd() tea.Cmd {
 	}
 }
 
+// startVideoExec suspends the TUI and runs one mpv video attempt. On failure
+// the next output option (e.g. gpu window after tct) is tried.
+func (m *Model) startVideoExec(argSets [][]string) tea.Cmd {
+	if len(argSets) == 0 {
+		return nil
+	}
+	cmd := exec.Command("mpv", argSets[0]...)
+	remaining := argSets[1:]
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return videoDoneMsg{err: err, remaining: remaining}
+	})
+}
 func (m *Model) toggleLikeSelected() tea.Cmd {
 	trk, ok := m.likeTarget()
 	if !ok {
@@ -1535,6 +1588,17 @@ func (m *Model) settingValue(row int) string {
 		return m.cfg.Visualizer
 	case setSpinner:
 		return m.cfg.Spinner
+	case setVideoOutput:
+		return m.cfg.VideoOutput
+	case setUiStyle:
+		return m.cfg.UiStyle
+	case setBackground:
+		return m.cfg.Background
+	case setAccent:
+		if m.cfg.Accent == "" {
+			return "theme default"
+		}
+		return m.cfg.Accent
 	case setSource:
 		return m.cfg.DefaultSource
 	case setFormat:
@@ -1567,7 +1631,7 @@ func (m *Model) persistConfig() bool {
 
 func (m *Model) cycleTheme(delta int) {
 	m.cfg.Theme = cycleChoice(m.cfg.Theme, config.ThemeChoices, delta)
-	m.theme = newTheme(effectiveThemeName(m.cfg))
+	m.theme = buildTheme(m.cfg)
 	if m.persistConfig() {
 		m.setNotice("Theme: " + m.cfg.Theme)
 	}
@@ -1611,6 +1675,25 @@ func (m *Model) cycleSetting(delta int) tea.Cmd {
 		if m.persistConfig() {
 			m.setNotice("Spinner: " + m.cfg.Spinner)
 		}
+	case setVideoOutput:
+		m.cfg.VideoOutput = cycleChoice(m.cfg.VideoOutput, config.VideoOutputChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("Video output: " + m.cfg.VideoOutput)
+		}
+	case setUiStyle:
+		m.cfg.UiStyle = cycleChoice(m.cfg.UiStyle, config.UiStyleChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("UI style: " + m.cfg.UiStyle)
+		}
+	case setBackground:
+		m.cfg.Background = cycleChoice(m.cfg.Background, config.BackgroundChoices, delta)
+		if m.persistConfig() {
+			m.setNotice("Background: " + m.cfg.Background)
+		}
+	case setAccent:
+		if delta > 0 {
+			return m.openEditAccentModal()
+		}
 	case setSource:
 		m.cfg.DefaultSource = cycleChoice(m.cfg.DefaultSource, config.SourceChoices, delta)
 		m.searchSource = m.cfg.DefaultSource
@@ -1633,7 +1716,7 @@ func (m *Model) cycleSetting(delta int) tea.Cmd {
 		}
 	case setColor:
 		m.cfg.Color = !m.cfg.Color
-		m.theme = newTheme(effectiveThemeName(m.cfg))
+		m.theme = buildTheme(m.cfg)
 		if m.persistConfig() {
 			if m.cfg.Color {
 				m.setNotice("Color: on")
