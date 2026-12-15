@@ -45,7 +45,7 @@ juke tui
 
 There are seven views on the top bar: **Now**, **Search**, **Queue**, **Lib** (playlists/Liked/Downloads), **Hist**, **Lyrics** and **Setup**.
 
-The **Now** screen is a single big player: spinning record art, a scrolling marquee title when it is too long, artist, status badges, a moving progress bar with playhead, and *one* visualization — whichever style you picked (bars, blocks, wave, dots, or spectrum). There is no separate player strip or visualizer repeated on top of every screen. Tracks carry a `video` flag set when yt-dlp resolves a video source (YouTube/YouTube Music, Vimeo, or formats with video). With `video_feel` set to `auto`, those video tracks get a retro CRT/VHS panel around the chosen visualization with `PLAY`/`SP` OSD, tape timecode and tracking noise. SoundCloud/audio-only tracks and local files stay normal unless `video_feel` is `on`; `off` disables it everywhere.
+The **Now** screen is a single big player: spinning record art, a scrolling marquee title when it is too long, artist, status badges, a moving progress bar with playhead, and *one* visualization — whichever style you picked (bars, blocks, wave, dots, or spectrum). There is no separate player strip or visualizer repeated on top of every screen. Tracks resolved from video sources carry a small `video` badge and can be watched with `V` (or `juke watch`). Everyone is clamped to the pane width using ANSI-safe truncation, so long titles and side-by-side panes do not wrap, flicker or shift.
 
 **Side-by-side view:** press `\` to open a second pane next to the current one (defaults to Lyrics beside Now, or Now beside any other view). Press `w` to switch focus between panes and `1`–`7` to change the focused pane's view — for example Now + Lyrics, Library + Queue, or Search + Playlist. Press `\` again to close it. On narrow terminals the focused view takes the full width.
 
@@ -81,11 +81,21 @@ Repeat and shuffle persist in config: `m` cycles repeat (off → all → one), `
 | `r` | Reload config/local data, refetch lyrics on Lyrics tab |
 | `q` / `ctrl+c` | Quit |
 
-In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it, with a live preview of the spinner, visualizer and theme swatches. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Retro video feel, Default source, Download format, Repeat, Shuffle, Download folder (opens a text input), and Color on/off. Setting Color off forces the monochrome theme.
+In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to change it, with a live preview of the spinner, visualizer and theme swatches. Settings save to `config.json` immediately: Theme, Visualizer, Spinner, Default source, Download format, Repeat, Shuffle, Download folder (opens a text input), and Color on/off. Setting Color off forces the monochrome theme.
 
 ### Terminal video
 
-`V` in the TUI (or `juke watch "<query or video URL>"` on the CLI) resolves a real muxed video stream for a YouTube/video track and plays it in the terminal using `mpv --vo=tct`. It stops the background audio mpv first, runs mpv in the foreground, and (for the TUI) returns to the interface when mpv exits. `--vo=gpu` opens a normal mpv video window instead. Terminal video depends on your terminal supporting mpv's `tct` output and on yt-dlp returning a progressive video format.
+Terminal video resolves the actual muxed video stream with yt-dlp and plays it in the terminal using `mpv --vo=tct`. It stops the background audio mpv first so audio does not overlap, runs mpv in the foreground, and (for the TUI) resumes the interface when mpv exits.
+
+```powershell
+juke watch "some music video"
+juke watch --source youtube "some music video"
+juke play --source youtube --watch "some music video"
+juke play --watch "some music video"
+juke watch --vo=gpu "some music video"      # normal mpv window instead of tct
+```
+
+In the TUI, select or play a YouTube/video track and press `V`. `--vo=gpu` (or any other mpv vo) opens a normal video window instead of terminal output. Terminal video depends on your terminal supporting mpv's `tct` output (Windows Terminal does) and on yt-dlp returning a progressive video format.
 
 ## CLI
 
@@ -95,6 +105,7 @@ Every command is standalone and exits when done.
 # Play (query, YouTube/SoundCloud URL, or a local downloaded file)
 juke play "daft punk veridis quo"
 juke play --source soundcloud "lofi beats"
+juke play --source youtube --watch "some music video"   # show actual video in terminal
 juke play "https://music.youtube.com/watch?v=..."
 
 # Playlists and Liked
@@ -163,7 +174,6 @@ juke config get theme
 juke config set theme retro                 # neon | ocean | sunset | matrix | retro | dracula | gruvbox | nord | mono
 juke config set visualizer spectrum         # bars | blocks | wave | dots | spectrum | off
 juke config set spinner tape                # vinyl | dots | tape | off
-juke config set video_feel auto             # auto | on | off
 juke config set default_source soundcloud   # auto | youtube-music | youtube | soundcloud
 juke config set download_dir "D:\Music\Juke"
 juke config set download_format mp3         # best | mp3 | m4a | opus | flac
@@ -189,7 +199,7 @@ Direct URLs for any site supported by `yt-dlp` work when passed to `play`, `queu
 
 Data lives in `%AppData%\juke` (`os.UserConfigDir()/juke`):
 
-- `config.json` — theme, visualizer, spinner, video_feel, sources, repeat/shuffle, download folder and format, color
+- `config.json` — theme, visualizer, spinner, sources, repeat/shuffle, download folder and format, color
 - `history.json` — played tracks with `last_played` and `play_count`
 - `liked.json` — Liked list
 - `playlists.json` — user playlists
@@ -240,5 +250,5 @@ internal/playlist            playlists and Liked store
 internal/queue               queue and now-playing store
 internal/lyrics              LRCLIB client, LRC parser, lyrics cache
 internal/download            yt-dlp audio downloads and Downloads folder scanning
-internal/tui                 Bubble Tea interface, big player, split panes, visualizers, themes, VHS, dashboard
+internal/tui                 Bubble Tea interface, big player, split panes, visualizers, themes, dashboard
 ```
