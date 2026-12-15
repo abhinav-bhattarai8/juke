@@ -95,21 +95,27 @@ In **Setup** (`7`), use `↑/↓` to pick an option and `←/→` or `enter` to 
 - **Spinners:** `vinyl`, `dots`, `tape`, `off`.
 - **Video output:** `auto` (tct terminal then gpu window fallback), `tct`, `gpu`.
 
-### Terminal video
+### Video playback (mpv window managed by the app)
 
-Video playback resolves the actual YouTube video and audio streams with yt-dlp. YouTube usually serves separate DASH video-only and audio-only URLs; juke gives the video URL to mpv and loads the audio URL via `--audio-file`, so both play together without downloading or merging. It stops the background audio mpv first, runs mpv in the foreground, and (for the TUI) resumes the interface when mpv exits.
+Video playback resolves the actual YouTube video and audio streams with yt-dlp. YouTube serves separate DASH video-only and audio-only URLs; juke passes the video URL to mpv and loads the audio URL via `--audio-file`, so both play together without downloading or merging.
 
-By default `video_output` is `auto`: juke tries mpv's true-color terminal output (`--vo=tct`) and automatically falls back to a normal mpv video window (`--vo=gpu`) if the terminal can't render tct.
+In the TUI, select or play a YouTube/video track and press `V`. juke stops the background audio stream, opens a managed mpv video window (`--vo=gpu`) with its own IPC pipe, and keeps the TUI running. The Now view switches to a **VIDEO PLAYING IN MPV** card with live playback state and progress. Controls inside the app:
+
+- `space` — pause/resume the video
+- `[` / `]` — seek back/forward 5 seconds
+- `V`, `Esc` or `s` — close the video window and return to the TUI
+- `q` — quit juke and close the video window
+- Closing the mpv window directly or letting the video finish also returns cleanly
+
+mpv's window is launched with `--focus-on=never` so terminal keys keep working; closing is handled over IPC (with a process-kill fallback so the window never hangs around). Video logs go to `mpv-video-debug.log` in the launch directory (ignored by git like the other logs).
 
 ```powershell
 juke watch "some music video"
 juke watch --source youtube "some music video"
-juke watch --vo=gpu "some music video"      # force a normal mpv video window
+juke watch --vo=tct "some music video"      # optional terminal rendering (CLI only)
 ```
 
-`juke play --source youtube "some music video"` also plays the actual video automatically; add `--audio` to keep it audio-only in the background player. `juke play --watch "..."` forces video for any source.
-
-In the TUI, select or play a YouTube/video track and press `V`. Set the preferred output in Setup (`Video output`: auto, tct, gpu) or with `juke config set video_output auto`.
+`juke play --source youtube "some music video"` also opens the actual video automatically; add `--audio` to keep it audio-only in the background player. `juke play --watch "..."` forces video for any source. `video_output` defaults to `auto`/`gpu` (visible mpv window); `--vo=tct` is available directly on `juke watch` if your terminal supports true-color terminal output.
 
 ## CLI
 
@@ -188,7 +194,7 @@ juke config get theme
 juke config set theme retro                 # neon | ocean | sunset | matrix | retro | dracula | gruvbox | nord | mono
 juke config set visualizer spectrum         # bars | blocks | wave | dots | spectrum | off
 juke config set spinner tape                # vinyl | dots | tape | off
-juke config set video_output auto           # auto (tct then window) | tct | gpu
+juke config set video_output auto           # auto/gpu = mpv window (default)
 juke config set ui_style glass              # classic | glass
 juke config set background aurora           # off | stars | rain | matrix | aurora | plasma
 juke config set accent "#FF4F81"            # any #RRGGBB, or "default"
@@ -268,5 +274,6 @@ internal/playlist            playlists and Liked store
 internal/queue               queue and now-playing store
 internal/lyrics              LRCLIB client, LRC parser, lyrics cache
 internal/download            yt-dlp audio downloads and Downloads folder scanning
+internal/video               managed mpv video window session over IPC
 internal/tui                 Bubble Tea interface, big player, split panes, visualizers, backgrounds, glass look, dashboard
 ```
