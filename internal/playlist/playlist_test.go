@@ -78,6 +78,33 @@ func TestPlaylistCRUDAndTracks(t *testing.T) {
 	}
 }
 
+func TestAddTracksBatchesAndDeduplicates(t *testing.T) {
+	setup(t)
+	if err := Create("Import"); err != nil {
+		t.Fatal(err)
+	}
+	tracks := []track.Track{
+		{Title: "One", Artist: "A", Query: "q1"},
+		{Title: "Two", Artist: "B", Query: "q2"},
+		{Title: "one", Artist: "a", Query: "q1-dup"},
+	}
+	added, err := AddTracks("Import", tracks)
+	if err != nil || added != 2 {
+		t.Fatalf("AddTracks = %d, %v; want 2, nil", added, err)
+	}
+	added, err = AddTracks("import", []track.Track{{Title: "Three", Query: "q3"}, {Title: "Two", Artist: "B", Query: "q2"}})
+	if err != nil || added != 1 {
+		t.Fatalf("second AddTracks = %d, %v; want 1, nil", added, err)
+	}
+	pl, err := Get("Import")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pl.Tracks) != 3 {
+		t.Fatalf("got %d tracks, want 3", len(pl.Tracks))
+	}
+}
+
 func TestLikedListOperations(t *testing.T) {
 	setup(t)
 

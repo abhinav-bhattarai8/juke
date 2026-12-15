@@ -176,6 +176,46 @@ func AddTrack(name string, trk track.Track) (added bool, err error) {
 	return true, savePlaylists(lists)
 }
 
+// AddTracks appends multiple tracks to the named playlist in one disk write,
+// skipping duplicates (by identity). It returns the number of tracks added.
+// This keeps public playlist imports fast for large playlists.
+func AddTracks(name string, tracks []track.Track) (added int, err error) {
+	lists, err := loadPlaylists()
+	if err != nil {
+		return 0, err
+	}
+	idx := indexOfPlaylist(lists, name)
+	if idx < 0 {
+		return 0, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	seen := make(map[string]bool, len(lists[idx].Tracks)+len(tracks))
+	for _, existing := range lists[idx].Tracks {
+		if key := existing.Identity(); key != "" {
+			seen[key] = true
+		}
+	}
+	for _, trk := range tracks {
+		clean := trk.Clean()
+		key := clean.Identity()
+		if key != "" && seen[key] {
+			continue
+		}
+		lists[idx].Tracks = append(lists[idx].Tracks, clean)
+		if key != "" {
+			seen[key] = true
+		}
+		added++
+	}
+	if added == 0 {
+		return 0, nil
+	}
+	lists[idx].UpdatedAt = time.Now()
+	if err := savePlaylists(lists); err != nil {
+		return 0, err
+	}
+	return added, nil
+}
+
 // RemoveTrack removes the track selected by selector (a 1-based index or a
 // case-insensitive substring of the track's display name/query) from a
 // playlist and returns the removed track.
