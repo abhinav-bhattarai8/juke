@@ -49,6 +49,24 @@ func TestNormalizeAndSet(t *testing.T) {
 	if err := Set(&cfg, "accent", "red"); err == nil {
 		t.Fatal("expected error for invalid accent")
 	}
+	if err := Set(&cfg, "ui_style", "double"); err != nil || cfg.UiStyle != "double" {
+		t.Fatalf("Set ui_style double = %v, got %q", err, cfg.UiStyle)
+	}
+	if err := Set(&cfg, "background", "synthwave"); err != nil || cfg.Background != "synthwave" {
+		t.Fatalf("Set background = %v, got %q", err, cfg.Background)
+	}
+	if err := Set(&cfg, "hue_shift", "400"); err != nil || cfg.HueShift != 40 {
+		t.Fatalf("Set hue_shift = %v, got %d", err, cfg.HueShift)
+	}
+	if err := Set(&cfg, "saturation", "80"); err != nil || cfg.Saturation != 80 {
+		t.Fatalf("Set saturation = %v, got %d", err, cfg.Saturation)
+	}
+	if err := Set(&cfg, "brightness", "120"); err != nil || cfg.Brightness != 120 {
+		t.Fatalf("Set brightness = %v, got %d", err, cfg.Brightness)
+	}
+	if err := Set(&cfg, "saturation", "999"); err == nil {
+		t.Fatal("expected error for saturation out of range")
+	}
 	if err := Set(&cfg, "repeat", "all"); err != nil || cfg.Repeat != "all" {
 		t.Fatalf("Set repeat = %v, cfg.Repeat = %q", err, cfg.Repeat)
 	}

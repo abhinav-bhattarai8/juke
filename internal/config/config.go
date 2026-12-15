@@ -18,12 +18,12 @@ const FileName = "config.json"
 
 // Options accepted by the config command and TUI.
 var (
-	ThemeChoices       = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "mono"}
+	ThemeChoices       = []string{"neon", "ocean", "sunset", "matrix", "retro", "dracula", "gruvbox", "nord", "midnight", "sakura", "ember", "mono"}
 	VisualizerChoices  = []string{"bars", "blocks", "wave", "dots", "spectrum", "off"}
 	SpinnerChoices     = []string{"vinyl", "dots", "tape", "off"}
 	VideoOutputChoices = []string{"auto", "gpu"}
-	UiStyleChoices     = []string{"classic", "glass"}
-	BackgroundChoices  = []string{"off", "stars", "rain", "matrix", "aurora", "plasma"}
+	UiStyleChoices     = []string{"classic", "glass", "double", "minimal"}
+	BackgroundChoices  = []string{"off", "stars", "rain", "matrix", "aurora", "plasma", "synthwave", "snow", "fireflies", "nebula"}
 	SourceChoices      = []string{"auto", "youtube-music", "youtube", "soundcloud"}
 	FormatChoices      = []string{"best", "mp3", "m4a", "opus", "flac"}
 	RepeatChoices      = []string{"off", "all", "one"}
@@ -38,6 +38,9 @@ type Config struct {
 	UiStyle        string `json:"ui_style"`
 	Background     string `json:"background"`
 	Accent         string `json:"accent"`
+	HueShift       int    `json:"hue_shift"`
+	Saturation     int    `json:"saturation"`
+	Brightness     int    `json:"brightness"`
 	DownloadDir    string `json:"download_dir"`
 	DownloadFormat string `json:"download_format"`
 	DefaultSource  string `json:"default_source"`
@@ -56,6 +59,9 @@ func Defaults() Config {
 		UiStyle:        "classic",
 		Background:     "off",
 		Accent:         "",
+		HueShift:       0,
+		Saturation:     100,
+		Brightness:     100,
 		DownloadDir:    DefaultDownloadDir(),
 		DownloadFormat: "best",
 		DefaultSource:  "auto",
@@ -118,7 +124,7 @@ func normalizeChoice(value string, allowed []string, fallback string) string {
 
 // Keys returns the supported config keys in display order.
 func Keys() []string {
-	return []string{"theme", "visualizer", "spinner", "video_output", "ui_style", "background", "accent", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
+	return []string{"theme", "visualizer", "spinner", "video_output", "ui_style", "background", "accent", "hue_shift", "saturation", "brightness", "download_dir", "download_format", "default_source", "repeat", "shuffle", "color"}
 }
 
 // Value returns the printable value for key.
@@ -141,6 +147,12 @@ func Value(cfg Config, key string) (string, error) {
 			return "theme default", nil
 		}
 		return cfg.Accent, nil
+	case "hue_shift":
+		return strconv.Itoa(cfg.HueShift), nil
+	case "saturation":
+		return strconv.Itoa(cfg.Saturation), nil
+	case "brightness":
+		return strconv.Itoa(cfg.Brightness), nil
 	case "download_dir":
 		return cfg.DownloadDir, nil
 	case "download_format":
@@ -207,6 +219,24 @@ func Set(cfg *Config, key, value string) error {
 			}
 		}
 		cfg.Accent = norm
+	case "hue_shift":
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid hue_shift %q (use 0-359)", value)
+		}
+		cfg.HueShift = ((n % 360) + 360) % 360
+	case "saturation":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 200 {
+			return fmt.Errorf("invalid saturation %q (use 0-200 percent)", value)
+		}
+		cfg.Saturation = n
+	case "brightness":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 40 || n > 200 {
+			return fmt.Errorf("invalid brightness %q (use 40-200 percent)", value)
+		}
+		cfg.Brightness = n
 	case "download_dir":
 		if v == "" {
 			return fmt.Errorf("download_dir cannot be empty")
