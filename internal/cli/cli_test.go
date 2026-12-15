@@ -39,6 +39,23 @@ func TestParseSeekArg(t *testing.T) {
 	}
 }
 
+func TestExtractSourceFlag(t *testing.T) {
+	source, rest, err := extractSourceFlag([]string{"--source", "sc", "some", "song"})
+	if err != nil || source != "soundcloud" || len(rest) != 2 || rest[0] != "some" || rest[1] != "song" {
+		t.Fatalf("extractSourceFlag = %q, %v, %v", source, rest, err)
+	}
+	source, rest, err = extractSourceFlag([]string{"--source=ytm", "query"})
+	if err != nil || source != "youtube-music" || len(rest) != 1 || rest[0] != "query" {
+		t.Fatalf("extractSourceFlag = %q, %v, %v", source, rest, err)
+	}
+	if _, _, err := extractSourceFlag([]string{"--source", "spotify", "x"}); err == nil {
+		t.Fatal("expected error for unknown source")
+	}
+	if _, _, err := extractSourceFlag([]string{"--source"}); err == nil {
+		t.Fatal("expected error for missing source value")
+	}
+}
+
 func TestFormatProgressBar(t *testing.T) {
 	got := formatProgressBar(11, 0, 100*time.Second)
 	want := "[●░░░░░░░░░░] 0:00 / 1:40"

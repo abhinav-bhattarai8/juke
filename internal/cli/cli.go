@@ -12,12 +12,16 @@ import (
 	"strings"
 	"time"
 
+	"juke/internal/config"
+	"juke/internal/download"
 	"juke/internal/history"
+	"juke/internal/lyrics"
 	"juke/internal/playback"
 	"juke/internal/player"
 	"juke/internal/playlist"
 	"juke/internal/queue"
 	"juke/internal/resolver"
+	"juke/internal/store"
 	"juke/internal/track"
 	"juke/internal/tui"
 )
@@ -62,8 +66,18 @@ func Run(args []string) int {
 		return cmdLiked()
 	case "playlist":
 		return cmdPlaylist(rest)
+	case "repeat":
+		return cmdRepeat(rest)
+	case "shuffle":
+		return cmdShuffle(rest)
 	case "search":
 		return cmdSearch(rest)
+	case "lyrics":
+		return cmdLyrics(rest)
+	case "download":
+		return cmdDownload(rest)
+	case "config":
+		return cmdConfig(rest)
 	case "help", "-h", "--help":
 		printUsage()
 		return 0
@@ -84,33 +98,69 @@ func runTUI() int {
 
 // --- play ------------------------------------------------------------------
 
+// extractSourceFlag pulls an optional --source/-s flag out of args. It returns
+// the normalized source (empty if none was supplied) and the remaining args.
+func extractSourceFlag(args []string) (source string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--source" || a == "-s":
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--source requires a value")
+			}
+			source = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--source="):
+			source = strings.TrimPrefix(a, "--source=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	if source != "" {
+		if !resolver.ValidSource(source) {
+			return "", nil, fmt.Errorf("unknown source %q (valid: %s)", source, strings.Join(resolver.SourceChoices, ", "))
+		}
+		source = resolver.NormalizeSource(source)
+	}
+	return source, rest, nil
+}
+
 func cmdPlay(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke play <query or URL> | --playlist <name> | --liked")
+	source, filtered, err := extractSourceFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Play error: %v\n", err)
+		return 1
+	}
+	if len(filtered) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke play [--source auto|youtube-music|youtube|soundcloud] <query or URL> | --playlist <name> | --liked")
 		return 1
 	}
 
+	mgr := playback.New()
+	if source != "" {
+		mgr.Source = source
+	}
+
 	switch {
-	case args[0] == "--liked" || args[0] == "-l":
-		return playNamedPlaylist(playlist.LikedName)
-	case args[0] == "--playlist" || args[0] == "-p":
-		if len(args) < 2 {
+	case filtered[0] == "--liked" || filtered[0] == "-l":
+		return playNamedPlaylist(mgr, playlist.LikedName)
+	case filtered[0] == "--playlist" || filtered[0] == "-p":
+		if len(filtered) < 2 {
 			fmt.Fprintln(os.Stderr, "Usage: juke play --playlist <name>")
 			return 1
 		}
-		return playNamedPlaylist(strings.Join(args[1:], " "))
-	case strings.HasPrefix(args[0], "--playlist="):
-		name := strings.TrimSpace(strings.TrimPrefix(args[0], "--playlist="))
+		return playNamedPlaylist(mgr, strings.Join(filtered[1:], " "))
+	case strings.HasPrefix(filtered[0], "--playlist="):
+		name := strings.TrimSpace(strings.TrimPrefix(filtered[0], "--playlist="))
 		if name == "" {
 			fmt.Fprintln(os.Stderr, "Usage: juke play --playlist=<name>")
 			return 1
 		}
-		return playNamedPlaylist(name)
+		return playNamedPlaylist(mgr, name)
 	}
 
-	query := strings.Join(args, " ")
+	query := strings.Join(filtered, " ")
 	fmt.Printf("Searching & resolving stream for %q...\n", query)
-	mgr := playback.New()
 	trk, err := mgr.PlayQuery(context.Background(), query)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Playback error: %v\n", err)
@@ -120,8 +170,7 @@ func cmdPlay(args []string) int {
 	return 0
 }
 
-func playNamedPlaylist(name string) int {
-	mgr := playback.New()
+func playNamedPlaylist(mgr *playback.Manager, name string) int {
 	trk, err := mgr.PlayList(context.Background(), name, 0)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Playback error: %v\n", err)
@@ -135,7 +184,7 @@ func playNamedPlaylist(name string) int {
 
 func cmdQueue(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke queue add <query or URL> | list | remove <index> | clear")
+		fmt.Fprintln(os.Stderr, "Usage: juke queue add [--source <src>] <query or URL> | list | remove <index> | save <playlist> | clear")
 		return 1
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
@@ -143,13 +192,21 @@ func cmdQueue(args []string) int {
 
 	switch action {
 	case "add":
-		if len(rest) == 0 {
-			fmt.Fprintln(os.Stderr, "Usage: juke queue add <query or URL>")
+		source, filtered, srcErr := extractSourceFlag(rest)
+		if srcErr != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", srcErr)
 			return 1
 		}
-		query := strings.Join(rest, " ")
+		if len(filtered) == 0 {
+			fmt.Fprintln(os.Stderr, "Usage: juke queue add [--source <src>] <query or URL>")
+			return 1
+		}
+		query := strings.Join(filtered, " ")
 		fmt.Printf("Resolving metadata for %q...\n", query)
 		mgr := playback.New()
+		if source != "" {
+			mgr.Source = source
+		}
 		trk, err := mgr.ResolveMetadata(context.Background(), query)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
@@ -209,6 +266,53 @@ func cmdQueue(args []string) int {
 		fmt.Printf("Removed from queue: %s\n", removed.DisplayName())
 		return 0
 
+	case "save":
+		name := strings.TrimSpace(strings.Join(rest, " "))
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "Usage: juke queue save <playlist name>")
+			return 1
+		}
+		st, err := queue.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		if len(st.Items) == 0 {
+			fmt.Fprintln(os.Stderr, "Queue is empty; nothing to save.")
+			return 1
+		}
+		if strings.EqualFold(name, playlist.LikedName) {
+			added := 0
+			for _, trk := range st.Items {
+				ok, err := playlist.Like(trk)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Like error: %v\n", err)
+					return 1
+				}
+				if ok {
+					added++
+				}
+			}
+			fmt.Printf("Saved %d queue track(s) to Liked (%d already present)\n", added, len(st.Items)-added)
+			return 0
+		}
+		if _, err := playlist.Get(name); errors.Is(err, playlist.ErrNotFound) {
+			if err := playlist.Create(name); err != nil {
+				fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+				return 1
+			}
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		added, err := playlist.AddTracks(name, st.Items)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Saved queue to playlist %q: %d added, %d already present\n", name, added, len(st.Items)-added)
+		return 0
+
 	case "clear":
 		if err := queue.Clear(); err != nil {
 			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
@@ -218,7 +322,7 @@ func cmdQueue(args []string) int {
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown queue action %q\nUsage: juke queue add <query or URL> | list | remove <index> | clear\n", args[0])
+		fmt.Fprintf(os.Stderr, "Unknown queue action %q\nUsage: juke queue add [--source <src>] <query or URL> | list | remove <index> | save <playlist> | clear\n", args[0])
 		return 1
 	}
 }
@@ -558,7 +662,7 @@ func printLikedList(liked []playlist.LikedTrack) {
 
 func cmdPlaylist(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke playlist list | create <name> | show <name> | add <name> <query or URL> | remove <name> <index or query> | delete <name>")
+		fmt.Fprintln(os.Stderr, "Usage: juke playlist list | create <name> | show <name> | add <name> <query or URL> | remove <name> <index or query> | import <name> <playlist URL> | delete <name>")
 		return 1
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
@@ -628,6 +732,47 @@ func cmdPlaylist(args []string) int {
 		for i, trk := range pl.Tracks {
 			fmt.Printf("%2d. %s%s\n", i+1, trk.DisplayName(), durationSuffix(trk))
 		}
+		return 0
+
+	case "import":
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke playlist import <name> <playlist URL>")
+			return 1
+		}
+		name := rest[0]
+		target := strings.Join(rest[1:], " ")
+		if strings.EqualFold(name, playlist.LikedName) {
+			fmt.Fprintln(os.Stderr, "Playlist error: Liked is built-in; import into a named playlist instead.")
+			return 1
+		}
+		created := false
+		if _, err := playlist.Get(name); errors.Is(err, playlist.ErrNotFound) {
+			if err := playlist.Create(name); err != nil {
+				fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+				return 1
+			}
+			created = true
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		fmt.Printf("Importing playlist metadata from %s...\n", target)
+		tracks, err := resolver.FetchPlaylistTracks(ctx, target, 0)
+		if err != nil {
+			if created {
+				_ = playlist.Delete(name)
+			}
+			fmt.Fprintf(os.Stderr, "Import error: %v\n", err)
+			return 1
+		}
+		added, err := playlist.AddTracks(name, tracks)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Playlist error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Imported %d track(s) into %q: %d added, %d already present\n", len(tracks), name, added, len(tracks)-added)
 		return 0
 
 	case "add":
@@ -716,17 +861,28 @@ func cmdPlaylist(args []string) int {
 	}
 }
 
-// --- search / YouTube Music suggestions ------------------------------------
+// --- search / multi-source suggestions -------------------------------------
 
 func cmdSearch(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: juke search <query>")
+	source, rest, err := extractSourceFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Search error: %v\n", err)
 		return 1
 	}
-	query := strings.Join(args, " ")
+	if len(rest) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke search [--source auto|youtube-music|youtube|soundcloud] <query>")
+		return 1
+	}
+	if source == "" {
+		source = resolver.NormalizeSource(config.Load().DefaultSource)
+		if !resolver.ValidSource(source) {
+			source = "auto"
+		}
+	}
+	query := strings.Join(rest, " ")
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	results, err := resolver.SearchMusic(ctx, query, 10)
+	results, err := resolver.SearchWithSource(ctx, query, source, 10)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Search error: %v\n", err)
 		return 1
@@ -735,6 +891,7 @@ func cmdSearch(args []string) int {
 		fmt.Println("No suggestions found.")
 		return 0
 	}
+	fmt.Printf("Suggestions from %s for %q:\n", resolver.SourceLabel(source), query)
 	for i, trk := range results {
 		fmt.Printf("%2d. %s%s\n", i+1, trk.DisplayName(), durationSuffix(trk))
 		if trk.Query != "" {
@@ -742,6 +899,294 @@ func cmdSearch(args []string) int {
 		}
 	}
 	return 0
+}
+
+// --- repeat / shuffle ------------------------------------------------------
+
+func cmdRepeat(args []string) int {
+	cfg := config.Load()
+	if len(args) == 0 {
+		fmt.Printf("Repeat: %s (off|all|one)\n", cfg.Repeat)
+		return 0
+	}
+	value := strings.ToLower(strings.TrimSpace(args[0]))
+	if value == "cycle" || value == "next" {
+		idx := 0
+		for i, c := range config.RepeatChoices {
+			if c == cfg.Repeat {
+				idx = i
+				break
+			}
+		}
+		value = config.RepeatChoices[(idx+1)%len(config.RepeatChoices)]
+	}
+	if err := config.Set(&cfg, "repeat", value); err != nil {
+		fmt.Fprintf(os.Stderr, "Repeat error: %v\n", err)
+		return 1
+	}
+	if err := config.Save(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Repeat: %s\n", cfg.Repeat)
+	return 0
+}
+
+func cmdShuffle(args []string) int {
+	cfg := config.Load()
+	if len(args) == 0 {
+		state := "off"
+		if cfg.Shuffle {
+			state = "on"
+		}
+		fmt.Printf("Shuffle: %s\n", state)
+		return 0
+	}
+	value := strings.ToLower(strings.TrimSpace(args[0]))
+	if value == "toggle" {
+		if cfg.Shuffle {
+			value = "off"
+		} else {
+			value = "on"
+		}
+	}
+	if err := config.Set(&cfg, "shuffle", value); err != nil {
+		fmt.Fprintf(os.Stderr, "Shuffle error: %v\n", err)
+		return 1
+	}
+	if err := config.Save(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+		return 1
+	}
+	state := "off"
+	if cfg.Shuffle {
+		state = "on"
+	}
+	fmt.Printf("Shuffle: %s\n", state)
+	return 0
+}
+
+// --- lyrics ----------------------------------------------------------------
+
+func cmdLyrics(args []string) int {
+	var trk track.Track
+	if len(args) == 0 {
+		st, err := queue.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Queue error: %v\n", err)
+			return 1
+		}
+		if st.NowPlaying == nil {
+			fmt.Fprintln(os.Stderr, "Nothing is playing. Usage: juke lyrics [query or URL]")
+			return 1
+		}
+		trk = *st.NowPlaying
+	} else {
+		query := strings.Join(args, " ")
+		mgr := playback.New()
+		resolved, err := mgr.ResolveMetadata(context.Background(), query)
+		if err != nil {
+			// Fall back to treating the text as a lyric search query directly.
+			trk = track.Track{Title: query}
+		} else {
+			trk = resolved
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := lyrics.Fetch(ctx, trk)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Lyrics error: %v\n", err)
+		return 1
+	}
+	title := trk.DisplayName()
+	if res.Title != "" {
+		title = res.Title
+		if res.Artist != "" {
+			title += " — " + res.Artist
+		}
+	}
+	fmt.Printf("Lyrics: %s\n\n", title)
+	if res.Instrumental && len(res.Lines) == 0 && strings.TrimSpace(res.PlainLyrics) == "" {
+		fmt.Println("(Instrumental)")
+		return 0
+	}
+	if len(res.Lines) > 0 {
+		for _, line := range res.Lines {
+			fmt.Println(line.Text)
+		}
+		return 0
+	}
+	if strings.TrimSpace(res.PlainLyrics) != "" {
+		fmt.Println(res.PlainLyrics)
+		return 0
+	}
+	fmt.Println("No lyric text available.")
+	return 0
+}
+
+// --- download --------------------------------------------------------------
+
+func cmdDownload(args []string) int {
+	cfg := config.Load()
+	source, dirOverride, formatOverride := "", "", ""
+	var queryParts []string
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--source" || a == "-s":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Download error: --source requires a value")
+				return 1
+			}
+			source = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--source="):
+			source = strings.TrimPrefix(a, "--source=")
+		case a == "--dir" || a == "-d":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Download error: --dir requires a folder")
+				return 1
+			}
+			dirOverride = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--dir="):
+			dirOverride = strings.TrimPrefix(a, "--dir=")
+		case a == "--format" || a == "-f":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Download error: --format requires a value")
+				return 1
+			}
+			formatOverride = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--format="):
+			formatOverride = strings.TrimPrefix(a, "--format=")
+		default:
+			queryParts = append(queryParts, a)
+		}
+	}
+	if len(queryParts) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: juke download [--dir <folder>] [--format best|mp3|m4a|opus|flac] [--source <src>] <query or URL>")
+		return 1
+	}
+	if source != "" && !resolver.ValidSource(source) {
+		fmt.Fprintf(os.Stderr, "Download error: unknown source %q (valid: %s)\n", source, strings.Join(resolver.SourceChoices, ", "))
+		return 1
+	}
+	query := strings.Join(queryParts, " ")
+	mgr := playback.New()
+	if source != "" {
+		mgr.Source = resolver.NormalizeSource(source)
+	}
+	fmt.Printf("Resolving %q...\n", query)
+	trk, err := mgr.ResolveMetadata(context.Background(), query)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Resolve error: %v\n", err)
+		return 1
+	}
+	if info, statErr := os.Stat(trk.Query); statErr == nil && !info.IsDir() {
+		fmt.Printf("Already local: %s\n", trk.Query)
+		return 0
+	}
+	dir := cfg.DownloadDir
+	if dirOverride != "" {
+		dir = dirOverride
+	}
+	format := cfg.DownloadFormat
+	if formatOverride != "" {
+		format = formatOverride
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	fmt.Printf("Downloading %s (format: %s) to %s...\n", trk.DisplayName(), format, dir)
+	saved, err := download.Download(ctx, trk, dir, format)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Download error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Saved: %s\n", saved)
+	return 0
+}
+
+// --- config / customization ------------------------------------------------
+
+func cmdConfig(args []string) int {
+	cfg := config.Load()
+	action := "show"
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	switch action {
+	case "show", "list":
+		for _, key := range config.Keys() {
+			value, _ := config.Value(cfg, key)
+			fmt.Printf("%-15s %s\n", key+":", value)
+		}
+		return 0
+
+	case "get":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: juke config get <key>")
+			return 1
+		}
+		value, err := config.Value(cfg, args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+			return 1
+		}
+		fmt.Println(value)
+		return 0
+
+	case "set":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "Usage: juke config set <key> <value>")
+			return 1
+		}
+		key := strings.ToLower(strings.TrimSpace(args[1]))
+		value := strings.Join(args[2:], " ")
+		if err := config.Set(&cfg, key, value); err != nil {
+			fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+			return 1
+		}
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+			return 1
+		}
+		// Reload so normalization is reflected in the printed value.
+		cfg = config.Load()
+		printable, _ := config.Value(cfg, key)
+		fmt.Printf("%s = %s\n", key, printable)
+		return 0
+
+	case "reset":
+		if err := config.Save(config.Defaults()); err != nil {
+			fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+			return 1
+		}
+		fmt.Println("Config reset to defaults.")
+		return 0
+
+	case "path":
+		p, err := store.Path(config.FileName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Config error: %v\n", err)
+			return 1
+		}
+		fmt.Println(p)
+		return 0
+
+	case "keys":
+		for _, key := range config.Keys() {
+			fmt.Println(key)
+		}
+		return 0
+
+	default:
+		fmt.Fprintln(os.Stderr, "Usage: juke config [show] | get <key> | set <key> <value> | reset | path | keys")
+		return 1
+	}
 }
 
 // --- formatting helpers ----------------------------------------------------
@@ -788,15 +1233,18 @@ func printUsage() {
 
 Usage:
   juke [tui]                                      Interactive Quick-Access TUI
-  juke play <query or URL>                        Resolve fresh stream and play
+  juke play [--source <src>] <query or URL>       Resolve fresh stream and play
   juke play --playlist <name>                     Play a local playlist (or "Liked")
   juke play --liked                               Play the Liked list
   juke pause | stop | status | reset              Playback controls
   juke seek <+seconds|-seconds|seconds>           Move the playhead (e.g. +5, -5, 60)
   juke next | prev                                Move through the queue
-  juke queue add <query or URL>                   Add track metadata to the queue
+  juke repeat [off|all|one|cycle]                 Set queued repeat mode
+  juke shuffle [on|off|toggle]                    Toggle shuffled next-track selection
+  juke queue add [--source <src>] <query or URL>  Add track metadata to the queue
   juke queue list                                 Show queue
   juke queue remove <index>                       Remove a queue item (1-based)
+  juke queue save <playlist>                      Save current queue as a playlist
   juke queue clear                                Empty the queue
   juke history [limit]                            Recent played tracks
   juke history play <index>                       Replay from history (fresh stream)
@@ -809,11 +1257,17 @@ Usage:
   juke playlist show <name>                       Show playlist tracks
   juke playlist add <name> <query or URL>         Add a track metadata entry
   juke playlist remove <name> <index or query>    Remove a track
+  juke playlist import <name> <playlist URL>      Import a public playlist (yt-dlp)
   juke playlist delete <name>                     Delete a playlist
-  juke search <query>                             YouTube Music suggestions
+  juke search [--source <src>] <query>            Search YT Music, YouTube or SoundCloud
+  juke lyrics [query or URL]                      Fetch lyrics (LRCLIB) for current/query
+  juke download [--dir D] [--format F] <query>    Save audio locally with yt-dlp
+  juke config [show|get|set|reset|path]           Themes, visualizer, spinner, sources
   juke help                                       Show this help
 
-TUI hotkeys: 1-5 tabs · / search · space pause · n/p next/prev · s stop
-             [ ] seek ±5s · l like · enter play · a queue · d remove (queue)
-             c clear (queue/history) · r refresh · q quit`)
+Sources: auto, youtube-music, youtube, soundcloud
+TUI hotkeys: 1-7 tabs · / search · space pause · n/p next/prev · s stop
+             [ ] seek ±5s · l like · P playlist · t theme · v visualizer
+             m repeat · z shuffle · enter play · a queue · d remove (queue)
+             N new playlist · x delete playlist · c clear · r refresh · q quit`)
 }
